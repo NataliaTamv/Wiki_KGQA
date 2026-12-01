@@ -26,6 +26,10 @@ MAX_SPARQL_REPAIRS = 2
 
 USE_PROPERTY_INDEX = os.getenv("USE_PROPERTY_INDEX", "1") == "1"
 USE_SOFT_HINT = os.getenv("USE_SOFT_HINT", "1") == "1"
+USE_EMPTY_REPAIR = os.getenv("USE_EMPTY_REPAIR", "1") == "1"   # [empty_repair]
+EMPTY_REPAIR_MAX_ENTITIES = 2
+EMPTY_REPAIR_OUT_PROPS = 60
+EMPTY_REPAIR_IN_PROPS = 25
 
 
 
@@ -211,11 +215,11 @@ def _question_type_candidates(question: str, mentions: dict) -> list:
     
     q = (question or "").strip()
     rest, via_superlative = None, False
-    m2 = _WH_IS_7D.match(q)            # (7d) "What is the largest country ..." -> "country ..."
+    m2 = _WH_IS_7D.match(q)            
     if m2 and _SUPERLATIVE_7D.match(m2.group(1)):
         rest, via_superlative = _SUPERLATIVE_7D.sub("", m2.group(1), count=1), True
     if rest is None:
-        m = _WH_START_7D.match(q)      # (7d) περιλαμβάνει και "In which ..."
+        m = _WH_START_7D.match(q)      
         rest = m.group(1) if m else None
     if rest is None:
         return []
@@ -227,7 +231,7 @@ def _question_type_candidates(question: str, mentions: dict) -> list:
         words.append(w)
         if len(words) >= 3:
             break
-    if not words or (via_superlative and len(words) == 1 and cut == "of"):   # "head of state" -> όχι "head"
+    if not words or (via_superlative and len(words) == 1 and cut == "of"):   
         return []
     entity_texts = [e.lower() for e in mentions.get("entities", [])]
     n = len(words)
@@ -235,7 +239,7 @@ def _question_type_candidates(question: str, mentions: dict) -> list:
     best = None
     for i, j in spans[:6]:
         span = " ".join(words[i:j])
-        # (7d) δεν αγνοούμε φράσεις μέσα σε entity mentions: το LLM εξάγει συχνά και την κλάση ως mention
+        
         for term in _term_variants(span):
             try:
                 links = entity_linker.link_entities([term])
@@ -253,7 +257,7 @@ def _question_type_candidates(question: str, mentions: dict) -> list:
     return [best[1]] if best else []
 
 
-# (8a) Υποψήφια entities από n-grams της ερώτησης -----------------------------------------------------------------
+
 USE_NGRAM_ENTITIES = os.getenv("USE_NGRAM_ENTITIES", "1") == "1"
 NGRAM_TOP_K = 1
 NGRAM_MAX_ENTITIES = 8
@@ -299,7 +303,7 @@ def _ngram_candidates(question: str, entity_links: dict, mentions: dict, answer_
         return []
     seen = {c.get("id") for cands in (entity_links or {}).values() for c in (cands or [])[:3]}
     seen |= {t.get("id") for t in (answer_type or [])}
-    ent_texts = [e.lower() for e in (mentions or {}).get("entities", [])]   # (8b)
+    ent_texts = [e.lower() for e in (mentions or {}).get("entities", [])]   
     toks = re.findall(r"[A-Za-z0-9][\w'.-]*", question or "")
     phrases = []
     for n in (3, 2, 1):
@@ -309,16 +313,16 @@ def _ngram_candidates(question: str, entity_links: dict, mentions: dict, answer_
                 continue
             phrase = " ".join(seg)
             pl = phrase.lower()
-            if any(pl != e and f" {pl} " in f" {e} " for e in ent_texts):   # (8b) γνήσιο υποσύνολο entity mention
+            if any(pl != e and f" {pl} " in f" {e} " for e in ent_texts):  
                 continue
             phrases.append(phrase)
     out, matched = [], []
-    for ph in phrases:                                   # (8c) από τις μακρύτερες φράσεις προς τις μικρότερες
+    for ph in phrases:                                   
         pl = ph.lower()
-        if any(f" {pl} " in f" {m} " for m in matched):   # περιέχεται σε φράση που ήδη βρήκε υποψήφιο
+        if any(f" {pl} " in f" {m} " for m in matched):  
             continue
         variants = _term_variants(ph)
-        for term in variants[1:] + variants[:1]:         # ενικός πρώτα, μετά όπως γράφεται
+        for term in variants[1:] + variants[:1]:        
             raw = _ngram_lookup(term)
             if not raw:
                 continue
@@ -336,6 +340,85 @@ def _ngram_candidates(question: str, entity_links: dict, mentions: dict, answer_
     except Exception:
         pass
     return out
+
+
+_QID_IN_QUERY = re.compile(r"\bwd:(Q\d+)\b")
+_DIRECT_NS = "http://www.wikidata.org/prop/direct/"
+_PMENU_CACHE = {}
+
+
+def _property_menu(qid):
+    """Properties που έχει πραγματικά η οντότητα: [(pid, label, "out"|"in")]. Χωρίς external ids."""
+    if qid in _PMENU_CACHE:
+        return _PMENU_CACHE[qid]
+    menu = []
+    try:
+        property_index.load()
+        meta = property_index._meta["props"]
+        ent = f"<http://www.wikidata.org/entity/{qid}>"
+        q_out = (f'SELECT ?p (COUNT(*) AS ?n) WHERE {{ {ent} ?p ?o . FILTER(STRSTARTS(STR(?p), "{_DIRECT_NS}")) }} '
+                 f'GROUP BY ?p ORDER BY DESC(?n)')
+        q_in = (f'SELECT ?p (COUNT(*) AS ?n) WHERE {{ {{ SELECT ?p WHERE {{ ?s ?p {ent} . '
+                f'FILTER(STRSTARTS(STR(?p), "{_DIRECT_NS}")) }} LIMIT 3000 }} }} GROUP BY ?p ORDER BY DESC(?n)')
+        for direction, q, cap in (("out", q_out, EMPTY_REPAIR_OUT_PROPS), ("in", q_in, EMPTY_REPAIR_IN_PROPS)):
+            try:
+                rows = sparql_executor.run_sparql(q)
+            except Exception:
+                rows = []
+            kept = 0
+            for r in rows:
+                pid = (r.get("p") or "").rsplit("/", 1)[-1]
+                m = meta.get(pid)
+                if not m or "ExternalId" in (m.get("type") or ""):
+                    continue
+                menu.append((pid, m.get("label", ""), direction))
+                kept += 1
+                if kept >= cap:
+                    break
+    except Exception:
+        menu = []
+    _PMENU_CACHE[qid] = menu
+    return menu
+
+
+def _empty_repair_context(sparql_query, entity_links):
+    
+    cc = getattr(sparql_generator, "COMMON_CLASSES", set())
+    cc = cc() if callable(cc) else cc
+    used = []
+    for q in _QID_IN_QUERY.findall(sparql_query or ""):
+        if q not in used:
+            used.append(q)
+    info = {}                                   # qid -> (mention, candidate)
+    for mention, cands in (entity_links or {}).items():
+        for c in cands or []:
+            info.setdefault(c.get("id"), (mention, c))
+    blocks = []
+    for qid in [q for q in used if q in info and q not in cc][:EMPTY_REPAIR_MAX_ENTITIES]:
+        mention, c = info[qid]
+        menu = _property_menu(qid)
+        if not menu:
+            continue
+        outs = [f"{p} {l}" for p, l, d in menu if d == "out"]
+        ins = [f"{p} {l}" for p, l, d in menu if d == "in"]
+        title = f"wd:{qid} ({c.get('label', mention)})"
+        if outs:
+            blocks.append(f"Properties that {title} has as SUBJECT (wd:{qid} wdt:P ?x):\n  " + "; ".join(outs))
+        if ins:
+            blocks.append(f"Properties that have {title} as OBJECT (?x wdt:P wd:{qid}):\n  " + "; ".join(ins))
+    alts = []
+    for mention, cands in (entity_links or {}).items():
+        ids = [c.get("id") for c in (cands or [])[:3]]
+        if not any(i in used for i in ids):
+            continue
+        others = [c for c in (cands or [])[:3] if c.get("id") not in used]
+        if others:
+            alts.append(f'  "{mention}": ' + "; ".join(
+                f"wd:{c['id']} ({c.get('label', '')}{': ' + c['description'] if c.get('description') else ''})" for c in others))
+    if alts:
+        blocks.append("Other candidates for the same mentions (use one only if the entity in the query seems to be a "
+                      "different sense than the question means):\n" + "\n".join(alts))
+    return "\n\n".join(blocks)
 
 
 def answer_question(question: str,few_shot: bool = True,verbose: bool = True,use_subgraph: bool = True,resolve_labels: bool = False,) -> dict:
@@ -502,6 +585,34 @@ def answer_question(question: str,few_shot: bool = True,verbose: bool = True,use
                 method = f"{method}+fb_{kind}"
                 break
 
+    empty_info = {"reason": "not_empty" if results else ("off" if not USE_EMPTY_REPAIR else "skipped")}   # (9b)
+    if (USE_EMPTY_REPAIR and not results and sparql_query     # [empty_repair]
+            and not re.search(r"\bASK\b", sparql_query, re.I)
+            and "_template" not in sparql_query):
+        try:
+            ctx = _empty_repair_context(sparql_query, entity_links)
+            empty_info = {"reason": "no_context", "ctx_chars": len(ctx or ""), "ctx": (ctx or "")[:400]}   # (9b)
+            if ctx:
+                new_q = sparql_generator.repair_empty(question, sparql_query, ctx)
+                new_q, _ = sparql_generator.enforce_known_qids(
+                    question, new_q, allowed_qids, entity_links, verbose=verbose)
+                empty_info["new_query"] = (new_q or "")[:500]   
+                empty_info["reason"] = "same_query"
+                if new_q and new_q.strip() != sparql_query.strip():
+                    empty_info["reason"] = "still_empty"
+                    new_res, _err = sparql_executor.run_sparql_checked(new_q)
+                    if new_res:
+                        empty_info["reason"] = "recovered"
+                        if verbose:
+                            print(f"[3.8/4] Repair σε άδειο αποτέλεσμα:\n{new_q}")
+                        sparql_query, results, fallback_used = new_q, new_res, "empty_repair"
+                        method = f"{method}+empty_repair"
+        except Exception as e:
+            empty_info["reason"] = "error"   # (9b)
+            empty_info["error"] = str(e)[:200]
+            if verbose:
+                print(f"[3.8/4] Αποτυχία empty repair: {e}")
+
     results = sparql_generator.keep_answer_column(results)
 
     
@@ -544,6 +655,7 @@ def answer_question(question: str,few_shot: bool = True,verbose: bool = True,use
         "answer_type": answer_type,
         "other_entities": other_entities,
         "fallback": fallback_used,
+        "empty_repair": empty_info,   # (9b)
         "sparql": sparql_query,
         "results": results,
         "labeled_results": labeled_results,
@@ -570,4 +682,422 @@ def diagnostics(result: dict) -> dict:
         "answer_type": result.get("answer_type"),
         "other_entities": [[o.get("id"), o.get("label"), o.get("phrase")] for o in (result.get("other_entities") or [])],
         "fallback": result.get("fallback"),
+        "empty_repair": result.get("empty_repair"),   # (9b)
     }
+
+
+# [llm_fallback]
+import os as _fb_os
+
+USE_LLM_FALLBACK = _fb_os.getenv("LLM_FALLBACK", "on").lower() in ("on", "1", "true")
+
+_core_answer_question = answer_question
+_core_diagnostics = diagnostics
+
+
+def _is_empty_result(result: dict) -> bool:
+    try:
+        from evaluation.evaluate import flatten_results
+        return not flatten_results(result.get("results"))
+    except Exception:
+        return not result.get("results")
+
+
+def answer_question(question: str, *args, **kwargs) -> dict:
+    """Όπως πριν. Αν το αποτέλεσμα είναι κενό και υπάρχει FALLBACK_LLM_MODEL, ξανατρέχει το pipeline με το δεύτερο μοντέλο."""
+    result = _core_answer_question(question, *args, **kwargs)
+    from settings_run import config as _cfg
+    model = getattr(_cfg, "FALLBACK_LLM_MODEL", "")
+    if not (USE_LLM_FALLBACK and model and _is_empty_result(result)):
+        return result
+    from scripts import llm_client as _lc
+    info = {"model": model, "first_method": result.get("method")}
+    if kwargs.get("verbose", True):
+        print(f"[fallback] κενό αποτέλεσμα -> δεύτερη προσπάθεια με {model}")
+    try:
+        with _lc.use_llm(model, getattr(_cfg, "FALLBACK_LLM_BASE_URL", None), getattr(_cfg, "FALLBACK_LLM_API_KEY", None)):
+            second = _core_answer_question(question, *args, **kwargs)
+    except Exception as e:
+        result["llm_fallback"] = {**info, "status": "error", "error": str(e)[:200]}
+        return result
+    if _is_empty_result(second):
+        result["llm_fallback"] = {**info, "status": "also_empty"}
+        return result
+    second["llm_fallback"] = {**info, "status": "used"}
+    second["method"] = f"fallback:{second.get('method')}"
+    return second
+
+
+def diagnostics(result: dict) -> dict:
+    d = _core_diagnostics(result)
+    if result.get("llm_fallback"):
+        d["llm_fallback"] = result["llm_fallback"]
+    return d
+
+# [relax_empty]
+import os as _rx_os
+import re as _rx
+
+USE_RELAX = _rx_os.getenv("RELAX_EMPTY", "off").lower() in ("on", "1", "true")
+USE_UNBOUND_FIX = _rx_os.getenv("UNBOUND_FIX", "off").lower() in ("on", "1", "true")
+RELAX_MAX_TRIES = int(_rx_os.getenv("RELAX_MAX_TRIES", "8"))
+
+_VAR = _rx.compile(r"\?[A-Za-z_][A-Za-z0-9_]*")
+_IRI = _rx.compile(r"<[^<>\s\"{}|^`\\]*>")
+
+
+def _sq_strip_comments(q: str) -> str:
+    """Αφαιρεί τα σχόλια # (όχι τα # μέσα σε IRIs ή strings)."""
+    out, i, n, quote = [], 0, len(q), None
+    while i < n:
+        c = q[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(q[i + 1]); i += 2; continue
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c; out.append(c)
+        elif c == "<":
+            m = _IRI.match(q, i)
+            if m:
+                out.append(m.group(0)); i = m.end(); continue
+            out.append(c)
+        elif c == "#":
+            while i < n and q[i] != "\n":
+                i += 1
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _sq_scan(q: str, start: int, stop_at_close: bool):
+    """Σαρώνει από το start. Επιστρέφει (θέση του } που κλείνει το επίπεδο 0, λίστα θέσεων τελείας-διαχωριστή στο επίπεδο 0)."""
+    depth_b, depth_p, i, n, quote, dots = 0, 0, start, len(q), None, []
+    while i < n:
+        c = q[i]
+        if quote:
+            if c == "\\":
+                i += 2; continue
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "<":
+            m = _IRI.match(q, i)
+            if m:
+                i = m.end(); continue
+        elif c == "(":
+            depth_p += 1
+        elif c == ")":
+            depth_p -= 1
+        elif c == "{":
+            depth_b += 1
+        elif c == "}":
+            if depth_b == 0 and stop_at_close:
+                return i, dots
+            depth_b -= 1
+        elif c == "." and depth_b == 0 and depth_p == 0:
+            nxt = q[i + 1] if i + 1 < n else " "
+            if nxt.isspace() or nxt == "}":
+                dots.append(i)
+        i += 1
+    return -1, dots
+
+
+_SQ_KW = _rx.compile(r"(?i)(FILTER|MINUS|OPTIONAL|BIND|GRAPH)\b")
+
+
+def _sq_balanced(b: str, i: int) -> int:
+    """Από μια ( ή { στη θέση i επιστρέφει τη θέση μετά το αντίστοιχο κλείσιμο."""
+    depth, n, quote = 0, len(b), None
+    while i < n:
+        c = b[i]
+        if quote:
+            if c == "\\":
+                i += 2; continue
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "<":
+            m = _IRI.match(b, i)
+            if m:
+                i = m.end(); continue
+        elif c in "({":
+            depth += 1
+        elif c in ")}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _sq_split_body(b: str):
+    """Σπάει το σώμα του WHERE σε statements (τριπλέτες, FILTER, MINUS, OPTIONAL, BIND). None αν βρεθεί εμφωλευμένο group."""
+    i, n, out = 0, len(b), []
+    while True:
+        while i < n and (b[i].isspace() or b[i] == "."):
+            i += 1
+        if i >= n:
+            return out
+        if b[i] == "{":
+            return None
+        m = _SQ_KW.match(b, i)
+        if m:
+            j = m.end()
+            while j < n and b[j] not in "({":
+                j += 1
+            if j >= n:
+                out.append(b[i:].strip()); return out
+            j = _sq_balanced(b, j)
+            out.append(b[i:j].strip()); i = j
+            continue
+        j, quote = i, None
+        while j < n:
+            c = b[j]
+            if quote:
+                if c == "\\":
+                    j += 2; continue
+                if c == quote:
+                    quote = None
+            elif c in "\"'":
+                quote = c
+            elif c == "<":
+                mm = _IRI.match(b, j)
+                if mm:
+                    j = mm.end(); continue
+            elif c in "({":
+                j = _sq_balanced(b, j); continue
+            elif c == ";":
+                return None
+            elif c == "." and (j + 1 >= n or b[j + 1].isspace()):
+                break
+            elif c.isspace() and _SQ_KW.match(b, j + 1) and j + 1 < n:
+                break
+            j += 1
+        out.append(b[i:j].strip()); i = j
+
+
+def _sq_parse(query: str):
+    
+    q = _sq_strip_comments(query or "").strip()
+    if not _rx.search(r"^\s*(?:PREFIX[^\n]*\n\s*)*SELECT\b", q, _rx.I):
+        return None
+    m = _rx.search(r"\bWHERE\s*\{|\{", q, _rx.I)
+    if not m:
+        return None
+    body_start = m.end()
+    close, dots = _sq_scan(q, body_start, True)
+    if close < 0:
+        return None
+    body = q[body_start:close]
+    if _rx.search(r"\b(UNION|SERVICE|VALUES|SELECT)\b", body, _rx.I):
+        return None
+    stmts = _sq_split_body(body)
+    if stmts is None:
+        return None
+    return q[:m.start()], stmts, q[close + 1:]
+
+
+def _sq_kind(stmt: str) -> str:
+    s = stmt.strip()
+    if _rx.match(r"(?i)filter\b", s):
+        return "filter"
+    if _rx.match(r"(?i)minus\b", s):
+        return "minus"
+    if _rx.match(r"(?i)(optional|bind|graph)\b", s) or s.startswith("{"):
+        return "other"
+    if _rx.search(r"wdt:P31\b|wdt:P279\b|\bwdt:P31\*|\ba\s+wikibase:", s):
+        return "class"
+    return "triple"
+
+
+def _sq_pattern_vars(stmts) -> set:
+    out = set()
+    for s in stmts:
+        k = _sq_kind(s)
+        if k in ("triple", "class", "other"):
+            out |= set(_VAR.findall(s))
+    return out
+
+
+def _sq_head_vars(head: str):
+    
+    m = _rx.search(r"SELECT\s+(?:DISTINCT\s+|REDUCED\s+)?(.*)$", head, _rx.I | _rx.S)
+    sel = m.group(1) if m else ""
+    aliases = set(_rx.findall(r"(?i)\bAS\s+(\?[A-Za-z_][A-Za-z0-9_]*)", sel))
+    need, plain_done = set(), False
+    for part in _rx.finditer(r"\((?:[^()]|\([^()]*\))*\)|\?[A-Za-z_][A-Za-z0-9_]*", sel):
+        t = part.group(0)
+        if t.startswith("("):
+            need |= set(_VAR.findall(_rx.sub(r"(?i)\bAS\s+\?\w+", "", t)))
+        elif not plain_done:
+            need.add(t); plain_done = True
+    return need, aliases
+
+
+def _sq_unbound_vars(query: str) -> list:
+    
+    p = _sq_parse(query)
+    if not p:
+        return []
+    head, stmts, tail = p
+    need, aliases = _sq_head_vars(head)
+    bound = _sq_pattern_vars(stmts)
+    bound |= set(_rx.findall(r"(?i)\bAS\s+(\?[A-Za-z_][A-Za-z0-9_]*)", " ".join(stmts)))
+    used = set(need)
+    for s in stmts:
+        if _sq_kind(s) == "filter" and not _rx.search(r"(?i)\bEXISTS\b", s):
+            used |= set(_VAR.findall(s))
+    used |= set(_VAR.findall(tail))
+    return sorted(v for v in used if v not in bound and v not in aliases)
+
+
+def _sq_relaxations(query: str) -> list:
+   
+    p = _sq_parse(query)
+    if not p:
+        return []
+    head, stmts, tail = p
+    need, aliases = _sq_head_vars(head)
+    need_tail = {v for v in _VAR.findall(tail) if v not in aliases}
+    out = []
+    for i, s in enumerate(stmts):
+        k = _sq_kind(s)
+        if k not in ("triple", "filter", "minus"):
+            continue
+        rest = stmts[:i] + stmts[i + 1:]
+        if not any(_sq_kind(r) == "triple" for r in rest):
+            continue                          
+        if k == "triple" and not (need | need_tail) <= _sq_pattern_vars(rest) | aliases:
+            continue
+        h = head
+        keep = _sq_pattern_vars(rest)
+        for v in _VAR.findall(head.split("SELECT", 1)[-1] if "SELECT" in head else ""):
+            if v not in keep and v not in need and v not in aliases:
+                h = _rx.sub(_rx.escape(v) + r"(?![A-Za-z0-9_])", "", h, count=1)
+        t = tail if _rx.search(r"(?i)\bLIMIT\b", tail) or _rx.search(r"(?i)\bCOUNT\s*\(", head) else tail.rstrip() + "\nLIMIT 100"
+        out.append((s, h + "WHERE {\n  " + " .\n  ".join(rest) + " .\n}" + t))
+    return out
+
+
+def _rx_run(sparql: str):
+    try:
+        rows = sparql_executor.run_sparql(sparql)
+    except Exception:
+        return []
+    try:
+        return sparql_generator.keep_answer_column(rows) or []
+    except Exception:
+        return rows or []
+
+
+def _rx_empty(result) -> bool:
+    try:
+        from evaluation.evaluate import flatten_results
+        return not flatten_results(result.get("results"))
+    except Exception:
+        return not result.get("results")
+
+
+_prev_answer_question = answer_question
+_prev_diagnostics = diagnostics
+
+
+def answer_question(question: str, *args, **kwargs) -> dict:
+    
+    result = _prev_answer_question(question, *args, **kwargs)
+    query = result.get("sparql") or ""
+    if not ((USE_RELAX or USE_UNBOUND_FIX) and query and _rx_empty(result)):
+        return result
+    verbose = kwargs.get("verbose", True)
+    info = {}
+    if USE_UNBOUND_FIX:
+        unbound = _sq_unbound_vars(query)
+        if unbound:
+            info["unbound"] = unbound
+            try:
+                fixed = sparql_generator.repair_sparql(
+                    question, query,
+                    "Variables " + ", ".join(unbound) + " are used but never bound in the WHERE clause. "
+                    "Use only variables that appear in a triple pattern, or define them.")
+            except Exception:
+                fixed = ""
+            if fixed and fixed.strip() != query.strip():
+                rows = _rx_run(fixed)
+                if rows:
+                    result.update({"results": rows, "sparql": fixed, "method": "varfix:" + str(result.get("method")),
+                                   "relaxation": {**info, "status": "unbound_fixed", "rows": len(rows)}})
+                    if verbose:
+                        print(f"[unbound_fix] {unbound} -> {len(rows)} γραμμές")
+                    return result
+    if USE_RELAX:
+        cands = _sq_relaxations(query)[:RELAX_MAX_TRIES]
+        best = None
+        for dropped, q2 in cands:
+            rows = _rx_run(q2)
+            if rows and (best is None or len(rows) < len(best[2])):
+                best = (dropped, q2, rows)
+        info["tried"] = len(cands)
+        if best:
+            result.update({"results": best[2], "sparql": best[1], "method": "relax:" + str(result.get("method")),
+                           "relaxation": {**info, "status": "relaxed", "dropped": best[0][:120], "rows": len(best[2])}})
+            if verbose:
+                print(f"[relax] αφαιρέθηκε «{best[0][:60]}» -> {len(best[2])} γραμμές")
+            return result
+    if info:
+        result["relaxation"] = {**info, "status": "no_gain"}
+    return result
+
+
+def diagnostics(result: dict) -> dict:
+    d = _prev_diagnostics(result)
+    if result.get("relaxation"):
+        d["relaxation"] = result["relaxation"]
+    return d
+
+
+
+_cz_prev_answer_question = answer_question
+_cz_prev_diagnostics = diagnostics
+
+
+def _cz_is_empty(result) -> bool:
+    try:
+        from evaluation.evaluate import flatten_results
+        return not flatten_results(result.get("results"))
+    except Exception:
+        return not result.get("results")
+
+
+def _cz_zero_final(result) -> bool:
+    rows = result.get("results") or []
+    return sparql_executor._count_zero(result.get("sparql") or "", rows)
+
+
+def answer_question(question: str, *args, **kwargs) -> dict:
+    sparql_executor._COUNT_ZERO_LOG.clear()
+    result = _cz_prev_answer_question(question, *args, **kwargs)
+    log = list(sparql_executor._COUNT_ZERO_LOG)
+    if not log:
+        return result
+    if _cz_is_empty(result) or _cz_zero_final(result):
+        q, rows = log[0]
+        result.update({"results": rows, "sparql": q, "method": f"{result.get('method')}+count0_kept",
+                       "count_zero": {"status": "kept_zero", "zero_queries": len(log)}})
+    else:
+        result["method"] = f"{result.get('method')}+count0"
+        result["count_zero"] = {"status": "retried_found", "zero_queries": len(log)}
+    return result
+
+
+def diagnostics(result: dict) -> dict:
+    d = _cz_prev_diagnostics(result)
+    if result.get("count_zero"):
+        d["count_zero"] = result["count_zero"]
+    return d

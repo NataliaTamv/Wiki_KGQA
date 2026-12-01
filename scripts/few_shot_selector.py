@@ -1,4 +1,5 @@
 import json
+import os  # [loo]
 import re
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
@@ -81,6 +82,10 @@ SPARQL:
 
 
 
+def _loo() -> bool:  # [loo]
+    return os.getenv("LOO", "off").strip().lower() in ("on", "1", "true", "yes")
+
+
 _TRAINING_EMBEDDINGS_CACHE = {}
 _embedder = SentenceTransformer('all-MiniLM-L6-v2')
 
@@ -101,18 +106,22 @@ def select_top_k(question: str, training_data: list[dict], k: int) -> list[dict]
     
     train_embeddings = _TRAINING_EMBEDDINGS_CACHE[train_key]
 
-    #  Υπολογισμός embedding για τη νέα ερώτηση
+  
     query_embedding = _embedder.encode([question], show_progress_bar=False)
 
-    #  Υπολογισμός Ομοιότητας (Cosine Similarity)
- 
+    
+  #για δοκιμες στο train set 
     similarities = cosine_similarity(query_embedding, train_embeddings)[0]
+    if _loo():  
+        for _i, _ex in enumerate(training_data):
+            if _ex["question"] == question:
+                similarities[_i] = -np.inf
     picked = _category_select(question, training_data, k)
     if picked is not None:
         general = [i for i in np.argsort(similarities)[::-1] if i not in picked]
         return [training_data[i] for i in (list(picked) + general)[:k]]
 
-    #  Ταξινόμηση και επιλογή των K καλύτερων (μεγαλύτερο cosine similarity)
+   
     top_k_indices = np.argsort(similarities)[::-1][:k]
 
     return [training_data[i] for i in top_k_indices]
@@ -175,7 +184,8 @@ def _category_select(question: str, training_data: list[dict], k: int):
         masked = _embedder.encode([_mask(ex["question"]) for ex in training_data], show_progress_bar=False)
         _CAT_CACHE[key] = (cats, masked)
     cats, masked = _CAT_CACHE[key]
-    in_cat = [i for i, c in enumerate(cats) if c == cat]
+    in_cat = [i for i, c in enumerate(cats) if c == cat
+              and not (_loo() and training_data[i]["question"] == question)]  # [loo]
     if len(in_cat) < 3:
         return None
     sims = cosine_similarity(_embedder.encode([_mask(question)], show_progress_bar=False), masked)[0]

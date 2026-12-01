@@ -96,6 +96,35 @@ def _format_property_candidates(cands: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# [agg_patterns]
+import os as _os
+USE_AGG_PATTERNS = _os.getenv("USE_AGG_PATTERNS", "1") == "1"
+
+_AGG_CUES = re.compile(
+    r"\b(how many|the most|more than (?:one|two|three|once|twice|\d+)|at least|multiple|several|fewest|the least)\b",
+    re.IGNORECASE)
+
+AGG_PATTERNS_BLOCK = """AGGREGATION PATTERNS. The question seems to count related items or to compare/filter by their NUMBER.
+These patterns OVERRIDE the earlier rule that forbids GROUP BY for superlatives. Use the one that fits:
+  1. How many: SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ... triples that define ?x ... }
+  2. The entity with the most (or fewest) related items, e.g. "which A has the most B":
+     SELECT ?a WHERE { ?a wdt:P31/wdt:P279* wd:<class of A> . ?b wdt:P31/wdt:P279* wd:<class of B> .
+                       ?b wdt:<relation> ?a . }        (or ?a wdt:<relation> ?b: follow the direction the property really has)
+     GROUP BY ?a ORDER BY DESC(COUNT(DISTINCT ?b)) LIMIT 1        (ASC for fewest)
+  3. At least N / more than one related item:
+     SELECT ?a WHERE { ?a wdt:<relation> ?b . ... } GROUP BY ?a HAVING (COUNT(DISTINCT ?b) > 1)
+     Do NOT emulate this with two copies of the triple and FILTER(?b1 != ?b2); use GROUP BY and HAVING.
+Rules: group by the entity that is the answer, count the related items, and select only the answer entity (not the count)
+unless the question asks for the number. Keep the class constraint on the grouped variable, and constrain the counted
+items to their class when the question names it. Mind the direction of the relation (which side is the subject).
+A superlative over a numeric VALUE property (population, area, height, date) is NOT a count: keep
+ORDER BY ?value LIMIT 1 without GROUP BY."""
+
+
+def _wants_agg_patterns(question: str) -> bool:
+    return bool(USE_AGG_PATTERNS and _AGG_CUES.search(question or ""))
+
+
 def _build_prompt(
     question: str, 
     entity_links: dict, 
@@ -190,6 +219,14 @@ Linked entities:
         prompt_parts.append(_format_property_candidates(property_candidates))
 
  
+    if _wants_agg_patterns(question):   # [agg_patterns]
+        prompt_parts.append(AGG_PATTERNS_BLOCK)
+
+    if not subgraph_hint:   # [freq_props]
+        _fp_block = frequent_properties_block(question)
+        if _fp_block:
+            prompt_parts.append(_fp_block)
+
     prompt_parts.append("SPARQL:")
 
     return "\n\n".join(prompt_parts)
@@ -456,11 +493,44 @@ SPARQL:"""
 
 
 def repair_sparql(question: str, query: str, error: str) -> str:
-    """Ζητά από το LLM να διορθώσει ένα query που απορρίφθηκε από τον server (HTTP 400)."""
+    
     prompt = REPAIR_PROMPT.format(question=question, query=query, error=error)
     raw_response = call_llm(prompt, system=SYSTEM_PROMPT, max_tokens=400)
     repaired = _extract_sparql(raw_response)
     return _ensure_prefixes(_ask_for_yes_no(question, _normalize_quantities(_fix_filter_syntax(repaired))))
+
+
+# [empty_repair]
+EMPTY_REPAIR_PROMPT = """A SPARQL query for a Wikidata question was valid and ran, but returned NO results.
+
+Question: {question}
+
+Query:
+```sparql
+{query}
+```
+
+Usually this means that a property is wrong (it is not used for this kind of fact in Wikidata), the
+direction of a property is wrong, an entity id denotes a different sense than the one meant, or a
+constraint is too strict.
+
+{context}
+
+Write a corrected query that answers the question. Prefer properties from the lists above when one of
+them expresses what the question asks; you may also use the statement form (p:/ps:/pq:) with the same
+property ids, or a property path. Use only entity ids that appear in the query or in the lists above.
+Keep the query as simple as the question allows. All earlier rules still apply: yes/no questions use ASK;
+superlatives use ORDER BY ... LIMIT 1.
+
+SPARQL:"""
+
+
+def repair_empty(question: str, query: str, context: str) -> str:
+    """Δεύτερη ευκαιρία για query που εκτελέστηκε αλλά έδωσε 0 γραμμές."""
+    prompt = EMPTY_REPAIR_PROMPT.format(question=question, query=query, context=context)
+    raw_response = call_llm(prompt, system=SYSTEM_PROMPT, max_tokens=400)
+    fixed = _extract_sparql(raw_response)
+    return _ensure_prefixes(_ask_for_yes_no(question, _normalize_quantities(_fix_filter_syntax(fixed))))
 
 
 _SINGLE_PROPERTY_TRIPLE = re.compile(
@@ -704,3 +774,58 @@ def _widen_types(query: str, answer_type: list = None) -> str:
     return re.sub(r"wdt:P31(\s+)wd:(Q\d+)",
                   lambda m: f"wdt:P31/wdt:P279*{m.group(1)}wd:{m.group(2)}" if m.group(2) in ids else m.group(0),
                   query or "")
+
+
+# [freq_props] Συχνές ιδιότητες των training queries ως προαιρετική υπενθύμιση στο prompt (βλ. apply_16_freq_props.py)
+FREQ_PROPS = _os.getenv("FREQ_PROPS", "off").strip().lower() in ("on", "1", "true", "yes")
+FREQ_PROPS_MIN = int(_os.getenv("FREQ_PROPS_MIN", "5"))
+FREQ_PROPS_MAX = int(_os.getenv("FREQ_PROPS_MAX", "25"))
+_FP_RE = re.compile(r"\b(?:wdt|p|ps|pq|psn|psv|pqv):(P\d+)\b")
+_FP_STATE = {}
+
+
+def _fp_init():
+    if _FP_STATE:
+        return
+    counts, per_q = _Counter(), {}
+    for ex in _TRAINING_EXAMPLES:
+        ps = set(_FP_RE.findall(ex.get("sparql", ""))) - _STRUCTURAL_PROPS
+        per_q[ex.get("question", "")] = ps
+        counts.update(ps)
+    _FP_STATE.update({"counts": counts, "per_q": per_q})
+
+
+def _fp_label(pid: str) -> str:
+    try:
+        from . import property_index
+        property_index.load()
+        return property_index._meta["props"].get(pid, {}).get("label", "") or ""
+    except Exception:
+        return ""
+
+
+def frequent_properties(question: str) -> list:
+    """[(pid, count)] των πιο συχνών ιδιοτήτων στα training queries (με LOO: χωρίς την ίδια την ερώτηση)."""
+    _fp_init()
+    try:
+        from .few_shot_selector import _loo
+        loo = _loo()
+    except Exception:
+        loo = False
+    own = _FP_STATE["per_q"].get(question, set()) if loo else set()
+    items = [(p, n - (1 if p in own else 0)) for p, n in _FP_STATE["counts"].items()]
+    items = [(p, n) for p, n in items if n >= FREQ_PROPS_MIN]
+    items.sort(key=lambda x: (-x[1], x[0]))
+    return items[:FREQ_PROPS_MAX]
+
+
+def frequent_properties_block(question: str) -> str:
+    if not FREQ_PROPS:
+        return ""
+    items = frequent_properties(question)
+    if not items:
+        return ""
+    listed = "; ".join(f"{p} {_fp_label(p)}".strip() for p, _ in items)
+    return ("PROPERTIES OFTEN NEEDED IN SIMILAR QUESTIONS (a reminder, not a suggestion to use them): " + listed + ". "
+            "Use one ONLY when the question really asks for it or constrains by it (for example as a filter, a qualifier "
+            "or a second condition); otherwise ignore this list. It does not replace the entity-specific properties above.")

@@ -136,7 +136,7 @@ def run_sparql_checked(
                 if status == 400 and e.response is not None:
                     syntax_error = _syntax_error_message(e.response)
                 if status in (400, 401, 403):
-                    break  # λάθος query ή credentials, το retry δεν βοηθάει
+                    break  
                 time.sleep(2 * (attempt + 1))
             except (requests.Timeout, requests.ConnectionError) as e:
                 last_error = e
@@ -158,10 +158,51 @@ def run_sparql(
     query: str,
     timeout: int = 60,
     max_retries: int = 2,
-    prefer_fallback_first: bool = False,  # κρατιέται για συμβατότητα, δεν χρησιμοποιείται
+    prefer_fallback_first: bool = False,  
 ) -> list[dict]:
     
     return run_sparql_checked(query, timeout=timeout, max_retries=max_retries)[0]
+
+
+# [count_zero] Ένα COUNT που δίνει 0 αντιμετωπίζεται ως κενό αποτέλεσμα (για να ξαναδοκιμάσει το pipeline). Βλ. apply_15_count_zero.py
+import re as _cz_re
+
+COUNT_ZERO_RETRY = os.getenv("COUNT_ZERO_RETRY", "off").lower() in ("on", "1", "true")
+_COUNT_ZERO_LOG = []          # (query, rows) των COUNT=0 της τρέχουσας ερώτησης (το αδειάζει το pipeline)
+
+
+def _count_zero(query, rows) -> bool:
+    if not (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) and len(rows[0]) == 1):
+        return False
+    if not _cz_re.search(r"\bCOUNT\s*\(", query or "", _cz_re.I):
+        return False
+    try:
+        return float(next(iter(rows[0].values()))) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+_CZ_PLAIN = [0]       # >0 όσο τρέχει κλήση μέσω run_sparql (εσωτερικά queries): εκεί ΔΕΝ εφαρμόζεται ο κανόνας
+_cz_orig_run_sparql_checked = run_sparql_checked
+
+
+def run_sparql_checked(query, *args, **kwargs):
+    rows, err = _cz_orig_run_sparql_checked(query, *args, **kwargs)
+    if COUNT_ZERO_RETRY and not err and not _CZ_PLAIN[0] and _count_zero(query, rows):
+        _COUNT_ZERO_LOG.append((query, rows))
+        return [], err
+    return rows, err
+
+
+_cz_orig_run_sparql = run_sparql
+
+
+def run_sparql(query, *args, **kwargs):
+    _CZ_PLAIN[0] += 1
+    try:
+        return _cz_orig_run_sparql(query, *args, **kwargs)
+    finally:
+        _CZ_PLAIN[0] -= 1
 
 
 if __name__ == "__main__":

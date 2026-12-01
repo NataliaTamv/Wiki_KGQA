@@ -39,6 +39,28 @@ def summarize(rows):
           f"κενή πρόβλεψη: {sum(not r['pred'] for r in rows)}/{len(rows)}")
 
 
+def _run_config_str():  # [freeze_v1]
+    """Μία γραμμή με όλα τα ενεργά features, για να ξέρουμε με τι έτρεξε κάθε run."""
+    try:
+        import os as _o
+        g = lambda obj, name, d="?": getattr(obj, name, d)
+        parts = [f"variant=prompt-baseline", f"model={g(config, 'LLM_MODEL')}", f"think={_o.getenv('LLM_THINK', 'default')}",
+                 f"few_shot_k={g(config, 'FEW_SHOT_K')}", f"fallback={g(config, 'FALLBACK_LLM_MODEL', '') or 'off'}",
+                 f"LOO={_o.getenv('LOO', 'off')}",
+                 f"relax={'on' if g(pipeline, 'USE_RELAX', False) or g(pipeline, 'USE_UNBOUND_FIX', False) else 'off'}",
+                 f"soft_hint={'on' if g(pipeline, 'USE_SOFT_HINT', True) else 'off'}"]
+        try:
+            from scripts import sparql_executor, sparql_generator
+            parts.append(f"count0={'on' if g(sparql_executor, 'COUNT_ZERO_RETRY', False) else 'off'}")
+            parts.append(f"freq_props={'on' if g(sparql_generator, 'FREQ_PROPS', False) else 'off'}")
+            parts.append(f"agg_patterns={'on' if g(sparql_generator, 'USE_AGG_PATTERNS', False) else 'off'}")
+        except Exception:
+            pass
+        return "config: " + " ".join(parts)
+    except Exception as e:
+        return f"config: (σφάλμα {e})"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--file", default="data/dev_6.json",
@@ -59,6 +81,7 @@ def main():
     if a.soft_hint is not None:
         pipeline.USE_SOFT_HINT = a.soft_hint == "1"
     print(f"[endpoint] {config.ENDPOINT_NAME} -> {config.WIKIKGQA_ENDPOINT}")
+    print("[config] " + _run_config_str())
 
     with open(a.file, encoding="utf-8") as f:
         dataset = json.load(f)
@@ -128,7 +151,7 @@ def main():
         from tools.run_log import log_run
         _notes = ('resume ' if a.resume else '') + (f'limit={a.limit} ' if a.limit else '') \
                  + (f'soft_hint={a.soft_hint}' if a.soft_hint is not None else '')
-        log_run(rows, a.file, tag=tag, t0=t_start, notes=_notes.strip())
+        log_run(rows, a.file, tag=tag, t0=t_start, notes=(_notes + " | " + _run_config_str()).strip())
     except Exception as _e:
         print('[run_log] απέτυχε:', _e)
     
