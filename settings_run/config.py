@@ -5,10 +5,7 @@ import sys
 from dotenv import load_dotenv
 
 load_dotenv()
-# ======================================================================================================
-# [run_settings]  ΡΥΘΜΙΣΕΙΣ RUN: άλλαξε ΕΔΩ. Υπερισχύουν των $env:... και του .env.
-#   ""= το αφαιρώ (default/κλειστό)   "x" = το ορίζω   None = δεν το αγγίζω (.env / default του κώδικα)
-# ======================================================================================================
+
 RUN_SETTINGS = {
     #
     "LLM_MODEL": "qwen2.5-coder:14b",   # `ollama list`: qwen2.5-coder:14b | qwen3.5:35b-a3b | llama3.1:8b-instruct-q8_0
@@ -19,12 +16,12 @@ RUN_SETTINGS = {
   
     "FEW_SHOT_K": "8",#3
     "USE_AGG_PATTERNS": "1",
-    # --- Fallback LLM (όταν το πρώτο δίνει κενό) ---
+    
     "FALLBACK_LLM_MODEL": "qwen3.5:35b-a3b",           # "" = χωρίς fallback, π.χ. "qwen3.5:35b-a3b"
     "FALLBACK_LLM_BASE_URL": None,
     "FALLBACK_LLM_API_KEY": None,
     "LLM_FALLBACK": "on",               
-    # --- Αξιολόγηση ---
+    
     "LOO": "off",                       # "on" μόνο σε training questions (leave-one-out)
    
     "RELAX_EMPTY": "off",
