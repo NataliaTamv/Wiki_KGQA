@@ -17,7 +17,7 @@ RUN_SETTINGS = {
     "FEW_SHOT_K": "8",#3
     "USE_AGG_PATTERNS": "1",
     # --- Fallback LLM (όταν το πρώτο δίνει κενό) ---
-    "FALLBACK_LLM_MODEL": "",           # "" = χωρίς fallback, π.χ. "qwen3.5:35b-a3b"
+    "FALLBACK_LLM_MODEL": "qwen3.5:35b-a3b",           # "" = χωρίς fallback, π.χ. "qwen3.5:35b-a3b"
     "FALLBACK_LLM_BASE_URL": None,
     "FALLBACK_LLM_API_KEY": None,
     "LLM_FALLBACK": "on",               
