@@ -269,6 +269,19 @@ _NG_STOP = set(_TYPE_STOP) | {"when", "where", "why", "how", "than", "as", "its"
                               "play", "played", "work", "worked"}
 _NG_CACHE: dict = {}
 
+# [ngram_fallback]
+import os as _ng_os
+
+NGRAM_FALLBACK_MODE = _ng_os.getenv("NGRAM_FALLBACK", "off").lower()
+NGRAM_FALLBACK = NGRAM_FALLBACK_MODE in ("on", "1", "true", "select")  # [ngram_select]
+NGRAM_FALLBACK_MODEL = _ng_os.getenv("NGRAM_FALLBACK_MODEL", "")
+NGRAM_WIDE_MAX = int(_ng_os.getenv("NGRAM_WIDE_MAX", "20") or 20)
+_NG_WIDE = False
+
+
+def _ng_cap() -> int:
+    return NGRAM_WIDE_MAX if _NG_WIDE else NGRAM_MAX_ENTITIES
+
 
 def _norm_label(s: str) -> str:
     return re.sub(r"[^a-z0-9 ]+", "", (s or "").lower().replace("-", " ")).strip()
@@ -297,12 +310,78 @@ def _ngram_lookup(term: str) -> list:
     return out
 
 
+# [demonym]
+import os as _dm_os, json as _dm_json
+from pathlib import Path as _DmPath
+
+DEMONYM_LOOKUP = _dm_os.getenv("DEMONYM_LOOKUP", "off").lower() in ("on", "1", "true")
+DEMONYM_MAX = int(_dm_os.getenv("DEMONYM_MAX", "3") or 3)
+DEMONYM_FILE = _dm_os.getenv("DEMONYM_FILE", "indexes/demonyms_en.json")
+_DEMONYM_TAB = None
+_DM_STOP = set("a an the of in on at to for by with from and or is are was were be been who whom whose which what when where how "
+               "do does did has have had that this these those it its as into than then there their they them he she his her not no".split())
+
+
+def _demonym_table() -> dict:
+    global _DEMONYM_TAB
+    if _DEMONYM_TAB is None:
+        _DEMONYM_TAB = {}
+        p = _DmPath(DEMONYM_FILE)
+        if not p.is_absolute():
+            p = _DmPath(__file__).resolve().parent.parent / DEMONYM_FILE
+        try:
+            _DEMONYM_TAB = _dm_json.loads(p.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"[demonym] ΔΕΝ φορτώθηκε ο πίνακας {p}: {e} (τρέξε build_demonym_table.py)")
+    return _DEMONYM_TAB
+
+
+def _demonym_candidates(question, seen) -> list:
+    
+    if not DEMONYM_LOOKUP:
+        return []
+    tab = _demonym_table()
+    if not tab:
+        return []
+    toks = re.findall(r"[A-Za-z][\w'.-]*", question or "")
+    out, got = [], set(seen or ())
+    done = []
+    for n in (3, 2, 1):
+        for i in range(len(toks) - n + 1):
+            seg = toks[i:i + n]
+            ph = " ".join(seg)
+            pl = ph.lower()
+            if len(pl) < 3 or seg[0].lower() in _DM_STOP or seg[-1].lower() in _DM_STOP:
+                continue
+            if any(f" {pl} " in f" {d} " for d in done):
+                continue
+            hit = tab.get(pl) or (tab.get(pl[:-1]) if pl.endswith("s") else None)
+            if not hit:
+                continue
+            done.append(pl)
+            for c in hit[:DEMONYM_MAX]:
+                if c["id"] not in got:
+                    got.add(c["id"])
+                    out.append({"phrase": ph, "id": c["id"], "label": c.get("label", ""), "description": ""})
+    return out
+
+
 def _ngram_candidates(question: str, entity_links: dict, mentions: dict, answer_type: list = None) -> list:
-    """Λίστα {"phrase","id","label","description"} για φράσεις της ερώτησης που δεν καλύπτονται από τα mentions (αλλαγή 8a)."""
-    if not USE_NGRAM_ENTITIES:
+    
+    _regular = bool(USE_NGRAM_ENTITIES or _NG_WIDE)   # [demonym]
+    if not (_regular or DEMONYM_LOOKUP):
         return []
     seen = {c.get("id") for cands in (entity_links or {}).values() for c in (cands or [])[:3]}
     seen |= {t.get("id") for t in (answer_type or [])}
+    _dem = _demonym_candidates(question, seen)   # [demonym]
+    seen |= {c['id'] for c in _dem}
+    if not _regular:
+        out = _dem[:_ng_cap()]
+        try:
+            out = entity_linker.add_descriptions(out) or out
+        except Exception:
+            pass
+        return out
     ent_texts = [e.lower() for e in (mentions or {}).get("entities", [])]   
     toks = re.findall(r"[A-Za-z0-9][\w'.-]*", question or "")
     phrases = []
@@ -313,13 +392,13 @@ def _ngram_candidates(question: str, entity_links: dict, mentions: dict, answer_
                 continue
             phrase = " ".join(seg)
             pl = phrase.lower()
-            if any(pl != e and f" {pl} " in f" {e} " for e in ent_texts):  
+            if (not _NG_WIDE) and any(pl != e and f" {pl} " in f" {e} " for e in ent_texts):  
                 continue
             phrases.append(phrase)
-    out, matched = [], []
+    out, matched = list(_dem), []   # [demonym] τα δημώνυμα μπαίνουν πρώτα
     for ph in phrases:                                   
         pl = ph.lower()
-        if any(f" {pl} " in f" {m} " for m in matched):  
+        if (not _NG_WIDE) and any(f" {pl} " in f" {m} " for m in matched):  
             continue
         variants = _term_variants(ph)
         for term in variants[1:] + variants[:1]:        
@@ -332,9 +411,9 @@ def _ngram_candidates(question: str, entity_links: dict, mentions: dict, answer_
                     seen.add(c["id"])
                     out.append({"phrase": ph, **c})
             break
-        if len(out) >= NGRAM_MAX_ENTITIES:
+        if len(out) >= _ng_cap():
             break
-    out = out[:NGRAM_MAX_ENTITIES]
+    out = out[:_ng_cap()]
     try:
         out = entity_linker.add_descriptions(out) or out
     except Exception:
@@ -348,7 +427,7 @@ _PMENU_CACHE = {}
 
 
 def _property_menu(qid):
-    """Properties που έχει πραγματικά η οντότητα: [(pid, label, "out"|"in")]. Χωρίς external ids."""
+   
     if qid in _PMENU_CACHE:
         return _PMENU_CACHE[qid]
     menu = []
@@ -379,6 +458,321 @@ def _property_menu(qid):
         menu = []
     _PMENU_CACHE[qid] = menu
     return menu
+
+
+# [prop_ngrams]
+import os as _png_os
+
+PROP_NGRAMS = _png_os.getenv("PROP_NGRAMS", "off").lower()
+PROP_NGRAM_K = int(_png_os.getenv("PROP_NGRAM_K", "2") or 2)
+PROP_NGRAM_MIN = float(_png_os.getenv("PROP_NGRAM_MIN", "0.5") or 0.5)
+PROP_NGRAM_MAX = int(_png_os.getenv("PROP_NGRAM_MAX", "8") or 8)
+_PNG_STOP = set("a an the of in on at to for by with from and or is are was were be been who whom whose which what when where how "
+                "do does did has have had that this these those it its as into than then there their they them he she his her not no".split())
+_PNG_KEY = "[other phrases of the question]"
+
+
+def _png_pid(c):
+    if isinstance(c, dict):
+        return c.get("id") or c.get("property_id") or c.get("pid") or c.get("property")
+    if isinstance(c, (list, tuple)) and c:
+        return c[0]
+    return None
+
+
+def _prop_ngram_active() -> bool:
+    if PROP_NGRAMS in ("on", "1", "true"):
+        return True
+    return PROP_NGRAMS == "fallback" and bool(globals().get("_NG_WIDE"))
+
+
+def _prop_ngram_candidates(question, relation_links, property_cands, hint) -> list:
+    seen = set()
+    for cands in (relation_links or {}).values():
+        for c in (cands or []):
+            seen.add(_png_pid(c))
+    for c in (property_cands or []):
+        seen.add(_png_pid(c))
+    try:
+        for h in ((hint or {}).get("hops") or []):
+            seen.add(h.get("property_id"))
+        for pid in ((hint or {}).get("path") or []):
+            seen.add(pid)
+    except Exception:
+        pass
+    toks = re.findall(r"[A-Za-z0-9][\w'.-]*", question or "")
+    phrases = []
+    for n in (3, 2, 1):
+        for i in range(len(toks) - n + 1):
+            seg = toks[i:i + n]
+            if seg[0].lower() in _PNG_STOP or seg[-1].lower() in _PNG_STOP:
+                continue
+            phrases.append(" ".join(seg))
+    best = {}
+    for ph in phrases:
+        try:
+            res = property_index.search(ph, k=PROP_NGRAM_K) or []
+        except Exception:
+            res = []
+        for c in res:
+            pid = c.get("id")
+            sc = float(c.get("score", 0) or 0)
+            if pid and pid not in seen and sc >= PROP_NGRAM_MIN and sc > best.get(pid, (0, None))[0]:
+                best[pid] = (sc, c.get("label"))
+    ranked = sorted(best.items(), key=lambda kv: -kv[1][0])[:PROP_NGRAM_MAX]
+    return [{"id": pid, "label": lb, "score": round(sc, 3)} for pid, (sc, lb) in ranked]
+
+
+# [qid_label_rule]
+import os as _qlr_os
+
+QID_LABEL_RULE = _qlr_os.getenv("QID_LABEL_RULE", "off").lower() in ("on", "1", "true")
+_QLR_CACHE = {}
+
+
+def _qlr_norm(s):
+    return " " + re.sub(r"[^a-z0-9 ]+", " ", str(s).lower()).strip() + " "
+
+
+def _qlr_variants(s):
+    n = _qlr_norm(s).strip()
+    return {" " + n + " ", " " + n + "s ", " " + (n[:-1] if n.endswith("s") else n) + " "}
+
+
+def _qlr_lit(v):
+    
+    v = str(v or "").strip()
+    if v.startswith('"'):
+        e = v.rfind('"')
+        if e > 0:
+            v = v[1:e]
+    return v
+
+
+def _qlr_labels(qids):
+    need = [q for q in qids if q not in _QLR_CACHE]
+    if need:
+        vals = " ".join(f"<http://www.wikidata.org/entity/{q}>" for q in need)
+        q = ("SELECT ?e ?l WHERE { VALUES ?e { %s } { ?e <http://www.w3.org/2000/01/rdf-schema#label> ?l } UNION "
+             "{ ?e <http://www.w3.org/2004/02/skos/core#altLabel> ?l } FILTER(LANG(?l) = \"en\") }" % vals)
+        got = {x: set() for x in need}
+        try:
+            for r in sparql_executor.run_sparql(q) or []:
+                e = str(r.get("e") or "").rsplit("/", 1)[-1]
+                if e in got:
+                    got[e].add(_qlr_lit(r.get("l")))
+        except Exception as ex:
+            print(f"[qid_label_rule] αποτυχία labels: {ex}")
+            return {x: set() for x in qids}
+        _QLR_CACHE.update(got)
+    return {x: _QLR_CACHE.get(x, set()) for x in qids}
+
+
+def _qid_label_rule_ok(question, query, allowed):
+    
+    if not QID_LABEL_RULE:
+        return []
+    try:
+        foreign = sparql_generator.foreign_qids(query, allowed) or []
+    except Exception:
+        return []
+    if not foreign:
+        return []
+    nt = _qlr_norm(question)
+    labs = _qlr_labels(list(dict.fromkeys(foreign)))
+    inv = {}
+    try:
+        if "_demonym_table" in globals():
+            for k, lst in _demonym_table().items():
+                for c in lst:
+                    inv.setdefault(c["id"], set()).add(k)
+    except Exception:
+        inv = {}
+    kept = []
+    for f in dict.fromkeys(foreign):
+        why = None
+        for lb in labs.get(f, ()):
+            if len(lb.strip()) >= 3 and any(v in nt for v in _qlr_variants(lb)):
+                why = f"label:{lb}"
+                break
+        if not why:
+            for dk in inv.get(f, ()):
+                if any(v in nt for v in _qlr_variants(dk)):
+                    why = f"demonym:{dk}"
+                    break
+        if why:
+            kept.append((f, why))
+    return kept
+
+
+# [soft_pool]
+import os as _sp_os
+
+SOFT_HINT_QUESTION = _sp_os.getenv("SOFT_HINT_QUESTION", "off").lower() in ("on", "1", "true")
+SOFT_POOL = _sp_os.getenv("SOFT_POOL", "off").lower() in ("on", "1", "true")
+SOFT_POOL_MAX = int(_sp_os.getenv("SOFT_POOL_MAX", "6") or 6)
+SOFT_POOL_MIN = float(_sp_os.getenv("SOFT_POOL_MIN", "0.3") or 0.3)
+SOFT_POOL_NEIGHBORS = int(_sp_os.getenv("SOFT_POOL_NEIGHBORS", "300") or 300)
+_SP_ENTITIES = 3          # πόσες οντότητες (η πρώτη υποψήφια κάθε mention) εξερευνώνται
+_SP_PER_GROUP = 3         # max patterns ανά (οντότητα, είδος, πρώτο property) 
+_SP_CACHE = {}
+_SP_STRUCT = {"P31", "P279"}
+_SP_PROP = "http://www.wikidata.org/prop/P"
+_SP_DIR = "http://www.wikidata.org/prop/direct/P"
+_SP_QUAL = "http://www.wikidata.org/prop/qualifier/P"
+_SP_STAT = "http://www.wikidata.org/prop/statement/P"
+_SP_ENT = "http://www.wikidata.org/entity/Q"
+
+
+def _sp_meta():
+    try:
+        property_index.load()
+        return property_index._meta["props"]
+    except Exception as e:
+        print("[soft_pool] το property_index δεν φορτώθηκε: %s" % e)
+        return {}
+
+
+def _sp_rows(query):
+    try:
+        return sparql_executor.run_sparql(query, timeout=25, max_retries=1) or []
+    except Exception:
+        return []
+
+
+def _sp_id(uri):
+    return str(uri or "").rsplit("/", 1)[-1]
+
+
+def _sp_int(v):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sp_ok(pid, meta):
+    m = meta.get(pid)
+    return bool(m) and "ExternalId" not in (m.get("type") or "")
+
+
+def _sp_qualifiers(qid):
+
+    key = ("q", qid)
+    if key in _SP_CACHE:
+        return _SP_CACHE[key]
+    ent = "<http://www.wikidata.org/entity/%s>" % qid
+    q_out = ('SELECT ?p ?pq (COUNT(*) AS ?n) WHERE { { SELECT ?p ?st WHERE { ' + ent + ' ?p ?st . '
+             'FILTER(STRSTARTS(STR(?p), "' + _SP_PROP + '")) } LIMIT 3000 } '
+             '?st ?pq ?v . FILTER(STRSTARTS(STR(?pq), "' + _SP_QUAL + '")) } GROUP BY ?p ?pq')
+    q_in = ('SELECT ?p ?pq (COUNT(*) AS ?n) WHERE { { SELECT ?p ?st WHERE { ?st ?p ' + ent + ' . '
+            'FILTER(STRSTARTS(STR(?p), "' + _SP_STAT + '")) } LIMIT 3000 } '
+            '?st ?pq ?v . FILTER(STRSTARTS(STR(?pq), "' + _SP_QUAL + '")) } GROUP BY ?p ?pq')
+    out = []
+    for kind, q in (("qual_out", q_out), ("qual_in", q_in)):
+        for r in _sp_rows(q):
+            out.append({"kind": kind, "main": _sp_id(r.get("p")), "pid": _sp_id(r.get("pq")), "n": _sp_int(r.get("n"))})
+    _SP_CACHE[key] = out
+    return out
+
+
+def _sp_hop2(qid):
+    """Διαδρομές δύο βημάτων: [{"dir","p1","p2","n"}], dir out: E -p1-> n -p2-> x, dir in: n -p1-> E, n -p2-> x. Δείγμα SOFT_POOL_NEIGHBORS γειτόνων."""
+    key = ("h", qid)
+    if key in _SP_CACHE:
+        return _SP_CACHE[key]
+    ent = "<http://www.wikidata.org/entity/%s>" % qid
+    flt = ('FILTER(STRSTARTS(STR(?p1), "' + _SP_DIR + '")) FILTER(STRSTARTS(STR(?s), "' + _SP_ENT + '"))')
+    first = {"out": ent + " ?p1 ?s . " + flt, "in": "?s ?p1 " + ent + " . " + flt}
+    out = []
+    for d, pat in first.items():
+        q = ('SELECT ?p1 ?p2 (COUNT(*) AS ?n) WHERE { { SELECT ?p1 ?s WHERE { ' + pat + ' } LIMIT ' + str(SOFT_POOL_NEIGHBORS) + ' } '
+             '?s ?p2 ?o . FILTER(STRSTARTS(STR(?p2), "' + _SP_DIR + '")) } GROUP BY ?p1 ?p2')
+        for r in _sp_rows(q):
+            out.append({"dir": d, "p1": _sp_id(r.get("p1")), "p2": _sp_id(r.get("p2")), "n": _sp_int(r.get("n"))})
+    _SP_CACHE[key] = out
+    return out
+
+
+def _soft_pool_candidates(question, entity_links, relation_chain):
+    """Επιπλέον υποψήφια του soft hint: qualifiers + hop2, με έτοιμο pattern. Κατάταξη με relation mentions + ολόκληρη την ερώτηση."""
+    meta = _sp_meta()
+    if not meta:
+        return []
+    ents = []
+    for mention, cands in (entity_links or {}).items():
+        c = (cands or [None])[0]
+        if c and c.get("id") and c["id"] not in [e[0] for e in ents]:
+            ents.append((c["id"], c.get("label") or mention))
+    items = []
+    for qid, el in ents[:_SP_ENTITIES]:
+        for r in _sp_qualifiers(qid):
+            if not (_sp_ok(r["pid"], meta) and _sp_ok(r["main"], meta)):
+                continue
+            if r["kind"] == "qual_out":
+                pat = "wd:%s p:%s ?st . ?st ps:%s ?v . ?st pq:%s ?x" % (qid, r["main"], r["main"], r["pid"])
+            else:
+                pat = "?s p:%s ?st . ?st ps:%s wd:%s . ?st pq:%s ?x" % (r["main"], r["main"], qid, r["pid"])
+            items.append({"qid": qid, "el": el, "kind": r["kind"], "group": (qid, r["kind"], r["main"]), "pid": r["pid"],
+                          "rank_label": meta[r["pid"]]["label"], "n": r["n"], "pattern": pat,
+                          "display": "%s (qualifier of '%s')" % (meta[r["pid"]]["label"], meta[r["main"]]["label"])})
+        h2 = _sp_hop2(qid)
+        maxn = {}
+        for r in h2:
+            k = (r["dir"], r["p1"])
+            maxn[k] = max(maxn.get(k, 0), r["n"])
+        for r in h2:
+            p1, p2, d = r["p1"], r["p2"], r["dir"]
+            if p2 in _SP_STRUCT or (p1 in _SP_STRUCT and d != "in") or p1 == p2:
+                continue
+            if not (_sp_ok(p1, meta) and _sp_ok(p2, meta)):
+                continue
+            if r["n"] < 2 and maxn[(d, p1)] >= 2:
+                continue
+            if d == "out":
+                pat = "wd:%s wdt:%s ?n . ?n wdt:%s ?x" % (qid, p1, p2)
+            else:
+                pat = "?n wdt:%s wd:%s . ?n wdt:%s ?x" % (p1, qid, p2)
+            items.append({"qid": qid, "el": el, "kind": "hop2", "group": (qid, "hop2", d, p1), "pid": p2,
+                          "rank_label": meta[p2]["label"], "n": r["n"], "pattern": pat,
+                          "display": "%s of related items, via '%s'" % (meta[p2]["label"], meta[p1]["label"])})
+    if not items:
+        return []
+    labels = list(dict.fromkeys(i["rank_label"] for i in items))
+    pseudo = [{"property_id": l, "property_label": l, "direction": "out"} for l in labels]
+    best = {}
+    for rel in [r for r in dict.fromkeys(relation_chain or []) if r] + [question]:
+        for x in subgraph.rank_properties(rel, pseudo, top_k=len(pseudo)):
+            best[x["property_id"]] = max(best.get(x["property_id"], 0.0), float(x["score"]))
+    for i in items:
+        i["score"] = best.get(i["rank_label"], 0.0)
+    items = sorted((i for i in items if i["score"] >= SOFT_POOL_MIN), key=lambda i: (-i["score"], -i["n"]))
+    out, per, seen = [], {}, set()
+    for i in items:
+        if i["pattern"] in seen or per.get(i["group"], 0) >= _SP_PER_GROUP:
+            continue
+        seen.add(i["pattern"])
+        per[i["group"]] = per.get(i["group"], 0) + 1
+        out.append({"qid": i["qid"], "entity_label": i["el"], "relation": "(question)", "property_id": i["pid"],
+                    "property_label": i["display"], "direction": "q" if i["kind"].startswith("qual") else "2",
+                    "score": round(i["score"], 3), "pattern": i["pattern"]})
+        if len(out) >= SOFT_POOL_MAX:
+            break
+    return out
+
+
+def _soft_candidates(question, entity_links, relation_chain):
+    
+    rels = list(relation_chain or [])
+    if SOFT_HINT_QUESTION and question and question not in rels:
+        rels.append(question)
+    out = list(candidate_properties(entity_links, rels)) if rels else []
+    if SOFT_POOL:
+        try:
+            out += _soft_pool_candidates(question, entity_links, relation_chain)
+        except Exception as e:
+            print("[soft_pool] αποτυχία: %s" % e)
+    return out
 
 
 def _empty_repair_context(sparql_query, entity_links):
@@ -459,8 +853,8 @@ def answer_question(question: str,few_shot: bool = True,verbose: bool = True,use
 
    
     property_cands = None
-    if USE_SOFT_HINT and use_subgraph and relation_chain and not hint:
-        property_cands = candidate_properties(entity_links, relation_chain)
+    if USE_SOFT_HINT and use_subgraph and (relation_chain or SOFT_HINT_QUESTION or SOFT_POOL) and not hint:   # [soft_pool]
+        property_cands = _soft_candidates(question, entity_links, relation_chain)
         if verbose:
             print("[3/4] Soft hint (properties του entity):")
             for c in property_cands:
@@ -498,6 +892,17 @@ def answer_question(question: str,few_shot: bool = True,verbose: bool = True,use
         print(f"[ngram_entities] αποτυχία: {e}")
     if verbose and other_entities:
         print(f"[3/4] Other entities (n-grams): {[(o['phrase'], o['id']) for o in other_entities]}")
+    # [prop_ngrams]
+    if _prop_ngram_active():
+        try:
+            _extra_props = _prop_ngram_candidates(question, relation_links, property_cands, hint)
+            if _extra_props:
+                relation_links = dict(relation_links or {})
+                relation_links[_PNG_KEY] = _extra_props
+                if verbose:
+                    print(f"[3/4] Property n-grams: {[(c['id'], c['label']) for c in _extra_props]}")
+        except Exception as e:
+            print(f"[prop_ngrams] failed: {e}")
     sparql_query = sparql_generator.generate_sparql(
         question=question,
         entity_links=entity_links,
@@ -514,8 +919,16 @@ def answer_question(question: str,few_shot: bool = True,verbose: bool = True,use
     elif "# alive_template" in (sparql_query or ""):
         method = "alive_template"
     allowed_qids = sparql_generator.allowed_qids(entity_links, hint, answer_type, extra=other_entities)
+    _qlr_kept = _qid_label_rule_ok(question, sparql_query, allowed_qids)   # [qid_label_rule]
+    if _qlr_kept:
+        allowed_qids = set(allowed_qids) | {q for q, _ in _qlr_kept}
+        if verbose:
+            print(f"[qid_label_rule] δεκτά ξένα QIDs: {_qlr_kept}")
     sparql_query, qid_info = sparql_generator.enforce_known_qids(
         question, sparql_query, allowed_qids, entity_links, verbose=verbose)
+    if _qlr_kept:   # [qid_label_rule]
+        qid_info = dict(qid_info or {})
+        qid_info["label_rule_kept"] = [[q, w] for q, w in _qlr_kept]
 
     if verbose:
         print(f"[3/4] SPARQL ({method}):\n{sparql_query}")
@@ -675,7 +1088,8 @@ def diagnostics(result: dict) -> dict:
         "relations": {m: top(c, 4) for m, c in (result.get("relation_links") or {}).items()},
         "hint": ({"qid": hint.get("qid"), "path": [h.get("property_id") for h in hint.get("hops", [])],
                   "score": round(hint.get("score", 0), 2)} if hint else None),
-        "soft_hint": [[c["property_id"], c["direction"], round(c["score"], 2)] for c in soft[:6]],
+        "soft_hint": [[c["property_id"], c["direction"], round(c["score"], 2)] + ([c["pattern"]] if c.get("pattern") else [])
+                      for c in soft[:(14 if (SOFT_HINT_QUESTION or SOFT_POOL) else 6)]],   # [soft_pool]
         "repair_attempts": result.get("repair_attempts"),
         "timing": result.get("timing"),
         "qid_check": result.get("qid_check"),
@@ -704,7 +1118,7 @@ def _is_empty_result(result: dict) -> bool:
 
 
 def answer_question(question: str, *args, **kwargs) -> dict:
-    """Όπως πριν. Αν το αποτέλεσμα είναι κενό και υπάρχει FALLBACK_LLM_MODEL, ξανατρέχει το pipeline με το δεύτερο μοντέλο."""
+   
     result = _core_answer_question(question, *args, **kwargs)
     from settings_run import config as _cfg
     model = getattr(_cfg, "FALLBACK_LLM_MODEL", "")
@@ -734,6 +1148,145 @@ def diagnostics(result: dict) -> dict:
         d["llm_fallback"] = result["llm_fallback"]
     return d
 
+# [ngram_fallback] τρίτο βήμα: ευρεία αναζήτηση n-grams όταν το αποτέλεσμα είναι ακόμα κενό
+_ng_extract_orig = extract_mentions
+
+_NG_SELECT_SYSTEM = "You extract mentions from a question about a knowledge graph. Reply with JSON only."
+
+
+_NG_SEL_LAST: dict = {}  # [ngram_select_log]
+
+
+def _ng_sel_fallback(question: str, reason: str) -> dict:
+    _NG_SEL_LAST["result"] = "fallback_to_original"
+    _NG_SEL_LAST["reason"] = reason
+    print("[ngram_select] -> αρχικά mentions (%s)" % reason)
+    return _ng_extract_orig(question)
+
+
+def _ng_select_extract(question: str) -> dict:
+   
+    _NG_SEL_LAST.clear()
+    try:
+        cands = _ngram_candidates(question, {}, {}, None) or []
+    except Exception as e:
+        return _ng_sel_fallback(question, "ngram_error: %s" % str(e)[:120])
+    seen, lines, phrases = set(), [], []
+    for c in cands:
+        ph = (c.get("phrase") or "").strip()
+        if not ph or ph.lower() in seen:
+            continue
+        seen.add(ph.lower())
+        phrases.append(ph)
+        lines.append('- "%s" -> %s' % (ph, c.get("label") or ""))
+    _NG_SEL_LAST["candidates"] = phrases
+    print("[ngram_select] candidates: %s" % phrases)
+    if not phrases:
+        return _ng_sel_fallback(question, "no_candidates")
+    prompt = (
+        "Question: " + question + "\n\n"
+        "Phrases of the question that match entries of the knowledge base (phrase -> label):\n"
+        + "\n".join(lines) + "\n\n"
+        "Return a JSON object with two lists:\n"
+        '- "entities": the phrases from the list above that name the things, classes or concepts the question is about. '
+        "Choose only phrases that appear in the list, exactly as written, and skip the ones that are function words or only describe the relation.\n"
+        '- "relations": short phrases (copied from the question) describing the relationship being asked.\n'
+        "Do not answer the question. JSON only."
+    )
+    try:
+        from scripts import llm_client as _lc_sel  # [ngram_select_fix]
+        raw = _lc_sel.call_llm(prompt, system=_NG_SELECT_SYSTEM, max_tokens=600)
+    except Exception as e:
+        return _ng_sel_fallback(question, "llm_error: %s" % str(e)[:120])
+    raw = raw if isinstance(raw, str) else str(raw)
+    _NG_SEL_LAST["raw"] = raw[:400]
+    print("[ngram_select] LLM raw: %s" % raw[:300].replace("\n", " "))
+    try:
+        data = _parse_mentions_json(raw)
+    except Exception as e:
+        return _ng_sel_fallback(question, "parse_error: %s" % str(e)[:120])
+    allowed = {p.lower(): p for p in phrases}  # [ngram_select_match]
+    for _c in cands:
+        _ph = (_c.get('phrase') or '').strip()
+        _lb = (_c.get('label') or '').strip().lower()
+        if _ph and _lb and _lb not in allowed:
+            allowed[_lb] = _ph
+    for _p in list(phrases):
+        _pl = _p.lower()
+        allowed.setdefault(_pl[:-1] if _pl.endswith('s') else _pl + 's', _p)
+    ql = (question or "").lower()
+    ents = []
+    for e in (data.get("entities") or []):
+        p = allowed.get(str(e).strip().lower())
+        if p and p not in ents:
+            ents.append(p)
+    rels = []
+    for r in (data.get("relations") or []):
+        r = str(r).strip()
+        if r and r.lower() in ql and r not in rels and r.lower().strip(' ?.') != ql.strip(' ?.'):
+            rels.append(r)
+    if not ents:
+        return _ng_sel_fallback(question, "no_valid_entities_chosen")
+    out = {"entities": ents, "relations": rels}
+    try:
+        from scripts.mention_cleaning import clean_mentions as _cm
+        out = _cm(out) or out
+    except Exception:
+        pass
+    _NG_SEL_LAST["result"] = "selected"
+    _NG_SEL_LAST["chosen"] = out
+    print("[ngram_select] chosen: %s" % out)
+    return out
+
+
+_ng_prev_answer_question = answer_question
+_ng_prev_diagnostics = diagnostics
+
+
+def answer_question(question: str, *args, **kwargs) -> dict:
+    result = _ng_prev_answer_question(question, *args, **kwargs)
+    if not (NGRAM_FALLBACK and _is_empty_result(result)):
+        return result
+    global _NG_WIDE, extract_mentions
+    _em_orig = extract_mentions
+    info = {"model": NGRAM_FALLBACK_MODEL or "main", "first_method": result.get("method")}
+    if kwargs.get("verbose", True):
+        print("[ngram_fallback] κενό αποτέλεσμα -> τρίτη προσπάθεια με ευρεία αναζήτηση n-grams")
+    _NG_WIDE = True
+    if NGRAM_FALLBACK_MODE == "select":
+        extract_mentions = _ng_select_extract
+    try:
+        if NGRAM_FALLBACK_MODEL:
+            from settings_run import config as _cfg3
+            from scripts import llm_client as _lc3
+            with _lc3.use_llm(NGRAM_FALLBACK_MODEL, getattr(_cfg3, "FALLBACK_LLM_BASE_URL", None),
+                              getattr(_cfg3, "FALLBACK_LLM_API_KEY", None)):
+                third = _core_answer_question(question, *args, **kwargs)
+        else:
+            third = _core_answer_question(question, *args, **kwargs)
+    except Exception as e:
+        result["ngram_fallback"] = {**info, "status": "error", "error": str(e)[:200], "select": dict(_NG_SEL_LAST)}
+        return result
+    finally:
+        _NG_WIDE = False
+        extract_mentions = _em_orig
+    if _is_empty_result(third):
+        result["ngram_fallback"] = {**info, "status": "also_empty", "select": dict(_NG_SEL_LAST)}
+        return result
+    third["ngram_fallback"] = {**info, "status": "used", "select": dict(_NG_SEL_LAST)}
+    third["method"] = f"{third.get('method')}+" + ("ngram_sel" if NGRAM_FALLBACK_MODE == "select" else "ngram_fb")
+    if result.get("llm_fallback"):
+        third["llm_fallback"] = result["llm_fallback"]
+    return third
+
+
+def diagnostics(result: dict) -> dict:
+    d = _ng_prev_diagnostics(result)
+    if result.get("ngram_fallback"):
+        d["ngram_fallback"] = result["ngram_fallback"]
+    return d
+
+
 # [relax_empty]
 import os as _rx_os
 import re as _rx
@@ -747,7 +1300,7 @@ _IRI = _rx.compile(r"<[^<>\s\"{}|^`\\]*>")
 
 
 def _sq_strip_comments(q: str) -> str:
-    """Αφαιρεί τα σχόλια # (όχι τα # μέσα σε IRIs ή strings)."""
+   
     out, i, n, quote = [], 0, len(q), None
     while i < n:
         c = q[i]
@@ -775,7 +1328,7 @@ def _sq_strip_comments(q: str) -> str:
 
 
 def _sq_scan(q: str, start: int, stop_at_close: bool):
-    """Σαρώνει από το start. Επιστρέφει (θέση του } που κλείνει το επίπεδο 0, λίστα θέσεων τελείας-διαχωριστή στο επίπεδο 0)."""
+    
     depth_b, depth_p, i, n, quote, dots = 0, 0, start, len(q), None, []
     while i < n:
         c = q[i]
@@ -812,7 +1365,7 @@ _SQ_KW = _rx.compile(r"(?i)(FILTER|MINUS|OPTIONAL|BIND|GRAPH)\b")
 
 
 def _sq_balanced(b: str, i: int) -> int:
-    """Από μια ( ή { στη θέση i επιστρέφει τη θέση μετά το αντίστοιχο κλείσιμο."""
+    
     depth, n, quote = 0, len(b), None
     while i < n:
         c = b[i]
@@ -838,7 +1391,7 @@ def _sq_balanced(b: str, i: int) -> int:
 
 
 def _sq_split_body(b: str):
-    """Σπάει το σώμα του WHERE σε statements (τριπλέτες, FILTER, MINUS, OPTIONAL, BIND). None αν βρεθεί εμφωλευμένο group."""
+    
     i, n, out = 0, len(b), []
     while True:
         while i < n and (b[i].isspace() or b[i] == "."):

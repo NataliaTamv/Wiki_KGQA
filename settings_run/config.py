@@ -5,32 +5,43 @@ import sys
 from dotenv import load_dotenv
 
 load_dotenv()
-# ======================================================================================================
-# [run_settings]  ΡΥΘΜΙΣΕΙΣ RUN: άλλαξε ΕΔΩ. Υπερισχύουν των $env:... και του .env.
-#   ""= το αφαιρώ (default/κλειστό)   "x" = το ορίζω   None = δεν το αγγίζω (.env / default του κώδικα)
-# ======================================================================================================
+
 RUN_SETTINGS = {
     #
-    "LLM_MODEL": "qwen2.5-coder:14b",   # `ollama list`: qwen2.5-coder:14b | qwen3.5:35b-a3b | llama3.1:8b-instruct-q8_0
+    "LLM_MODEL": "qwen2.5:14b-instruct",   # `ollama list`: qwen2.5-coder:14b | qwen3.5:35b-a3b | llama3.1:8b-instruct-q8_0
     "LLM_BASE_URL": "http://localhost:11434/v1",   # για Colab 
     "LLM_API_KEY": "ollama",
-    "LLM_THINK": "",                    # "" = default μοντέλου | "off" | "on" (μόνο μοντέλα thinking)
+    "LLM_THINK": "off",                    
     "LLM_THINK_MAX_TOKENS": None,       # μόνο όταν LLM_THINK="on"
   
     "FEW_SHOT_K": "8",#3
     "USE_AGG_PATTERNS": "1",
     # --- Fallback LLM (όταν το πρώτο δίνει κενό) ---
-    "FALLBACK_LLM_MODEL": "qwen3.5:35b-a3b",           # "" = χωρίς fallback, π.χ. "qwen3.5:35b-a3b"
+    "FALLBACK_LLM_MODEL": "",           # "" = χωρίς fallback, π.χ. "qwen3.5:35b-a3b"
     "FALLBACK_LLM_BASE_URL": None,
     "FALLBACK_LLM_API_KEY": None,
     "LLM_FALLBACK": "on",               
-    # --- Αξιολόγηση ---
-    "LOO": "off",                       # "on" μόνο σε training questions (leave-one-out)
+   
+    "LOO": "on",                       # "on" μόνο σε training questions (leave-one-out)
    
     "RELAX_EMPTY": "off",
     "UNBOUND_FIX": "off",
-    "COUNT_ZERO_RETRY": "off",
+    "COUNT_ZERO_RETRY": "on",
     "FREQ_PROPS": "off",
+    "NGRAM_FALLBACK": "select",         
+    "NGRAM_FALLBACK_MODEL": "",         # "" = το κύριο μοντέλο, αλλιώς π.χ. "qwen3.5:35b-a3b"
+    "NGRAM_WIDE_MAX": "20",             # μέγιστοι υποψήφιοι n-grams στην ευρεία λειτουργία
+    "PROP_NGRAMS": "fallback",              # "on" | "fallback" (μόνο στο τρίτο πέρασμα) | "off"
+    "PROP_NGRAM_K": "2",
+    "PROP_NGRAM_MIN": "0.5",
+    "PROP_NGRAM_MAX": "8",
+    "DEMONYM_LOOKUP": "on",         # "on": δημώνυμα (P1549) -> χώρες/ήπειροι ως υποψήφιες οντότητες
+    "DEMONYM_MAX": "3",
+    "SOFT_HINT_QUESTION": "on",   # "on": το soft hint κατατάσσει properties και με ολόκληρη την ερώτηση
+    "SOFT_POOL": "on",            # "on": + qualifiers και διαδρομές δύο βημάτων στο soft hint
+    "SOFT_POOL_MAX": "6",
+    "SOFT_POOL_MIN": "0.3",
+    "QID_LABEL_RULE": "on",         # "on": ξένο QID δεκτό αν το label/alias/δημώνυμό του εμφανίζεται στην ερώτηση
 }
 for _k, _v in RUN_SETTINGS.items():
     if _v is None:

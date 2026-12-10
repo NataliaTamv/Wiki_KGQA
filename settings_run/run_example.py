@@ -39,13 +39,13 @@ def summarize(rows):
           f"κενή πρόβλεψη: {sum(not r['pred'] for r in rows)}/{len(rows)}")
 
 
-def _run_config_str():  # [freeze_v1]
-    """Μία γραμμή με όλα τα ενεργά features, για να ξέρουμε με τι έτρεξε κάθε run."""
+def _run_config_str():  # για τα ενεργα features και flags του pipeline
+    
     try:
         import os as _o
         g = lambda obj, name, d="?": getattr(obj, name, d)
         parts = [f"variant=prompt-baseline", f"model={g(config, 'LLM_MODEL')}", f"think={_o.getenv('LLM_THINK', 'default')}",
-                 f"few_shot_k={g(config, 'FEW_SHOT_K')}", f"fallback={g(config, 'FALLBACK_LLM_MODEL', '') or 'off'}",
+                 f"few_shot_k={g(config, 'FEW_SHOT_K')}", f"fallback={g(config, 'FALLBACK_LLM_MODEL', '') or 'off'}", f"ngram_fb={__import__('os').getenv('NGRAM_FALLBACK', 'off')}", f"demonym={__import__('os').getenv('DEMONYM_LOOKUP', 'off')}", f"qidrule={__import__('os').getenv('QID_LABEL_RULE', 'off')}", f"softq={__import__('os').getenv('SOFT_HINT_QUESTION', 'off')}", f"softpool={__import__('os').getenv('SOFT_POOL', 'off')}", f"prop_ng={__import__('os').getenv('PROP_NGRAMS', 'off')}",
                  f"LOO={_o.getenv('LOO', 'off')}",
                  f"relax={'on' if g(pipeline, 'USE_RELAX', False) or g(pipeline, 'USE_UNBOUND_FIX', False) else 'off'}",
                  f"soft_hint={'on' if g(pipeline, 'USE_SOFT_HINT', True) else 'off'}"]

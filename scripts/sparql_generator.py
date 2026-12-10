@@ -87,12 +87,23 @@ def _format_property_candidates(cands: list[dict]) -> str:
              "a suggestion, not certain). If one of them expresses what the question asks, use it; "
              "otherwise rely on your own knowledge. All rules above still apply, e.g. yes/no questions "
              "must be ASK queries and superlatives use ORDER BY ... LIMIT 1 without GROUP BY:"]
+    extra = []   # [soft_pool]
     for c in cands:
+        if c.get("pattern"):
+            extra.append(c)
+            continue
         if c.get("direction") == "in":
             pattern = f"?x wdt:{c['property_id']} wd:{c['qid']}"
         else:
             pattern = f"wd:{c['qid']} wdt:{c['property_id']} ?x"
         lines.append(f"  - {c['property_label']} ({c.get('entity_label')}): {pattern}")
+    if extra:   # [soft_pool]
+        lines.append("MULTI-STEP AND QUALIFIER PATTERNS found around these entities (a chain through a related item, or a statement "
+                     "qualifier such as a date or a role). Use one ONLY if the question needs it. A pattern with several triples is ONE "
+                     "unit: use all its triples together (this overrides the rule about a single property). ?st is a statement node, "
+                     "?n a related item, ?x the value:")
+        for c in extra:
+            lines.append(f"  - {c['property_label']} ({c.get('entity_label')}): {c['pattern']}")
     return "\n".join(lines)
 
 
