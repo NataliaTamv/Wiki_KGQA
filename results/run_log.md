@@ -14,3 +14,5 @@
 | 12 | 08/12 03:04 | DevAllquestionsE                             | endp2    | dev_questions_all.json    | qwen2.5-coder:14b | 8 | 100 | 0.63 | 0.64 | 0.66 | 58/13/20/9     | 348 |
 | 13 | 08/12 15:11 | TestAllQuestions8Shot2Models(Ε)              | endp2    | test_questions_all.json   | qwen2.5-coder:14b | 8 | 75  | 0.37 | 0.39 | 0.42 | 19/22/21/13    | 420 |
 | 14 | 09/12 01:53 | TestAllQuestions8Shot(noFallback)            | endp2    | test_questions_all.json   | qwen2.5:14b       | 8 | 75  | 0.31 | 0.31 | 0.36 | 17/16/23/19    | 272 |      
+| 15 | 13/12 20:31 | DevAllQuestions8Shot2Models(Exec)            | endp2    | dev_questions_all.json    | qwen2.5-coder:14b | 8 | 100 | 0.63 | 0.65 | 0.65 | 58/13/23/6     | 391 |
+| 16 | 14/12 06:48 | TestAllQuestions8Shot2Models(Εxec)           | endp2    | dev_questions_all.json    | qwen2.5-coder:14b | 8 | 75  | 0.41 | 0.42 | 0.48 | 22/22/20/11    | 455 |
