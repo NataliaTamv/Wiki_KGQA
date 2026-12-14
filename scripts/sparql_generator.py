@@ -183,6 +183,12 @@ Linked entities:
             if t.get("prop"):
                 _p = "P31/wdt:P279*" if t["prop"] == "P31" else t["prop"]
                 context += f" [filter: ?x wdt:{_p} wd:{t['id']}]"
+    if answer_type and __import__("os").getenv("ANSWER_TYPE_HOP", "off").lower() in ("on", "1", "true", "yes") \
+            and any(t.get("id") in ("Q6256", "Q3624078") for t in answer_type):   # [answer_type_hop]
+        context += ("\nNote: the class above describes the FINAL answer variable only. If the entity that the question's relation leads to "
+                    "is not itself such a country (for example a team, organization, work or person), do NOT filter that entity by the class; "
+                    "instead reach the final answer from it with one more property (e.g. wdt:P17 for the country of a team or place, "
+                    "wdt:P27 for the country of citizenship of a person) and apply the class filter only to that final variable.")
     if other_entities:   # (8a)
         context += ("\nOther entities that may be relevant (matched on phrases of the question). Use one ONLY if the "
                     "question needs it, e.g. as a class or as a constraint; otherwise ignore it:")

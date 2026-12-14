@@ -15,6 +15,7 @@ def search_wikidata(mention: str, entity_type: str = "item", limit: int = 10) ->
     if entity_type == "item" and _use_local_search():
         from .local_entity_search import search_local
         candidates = search_local(mention, max(limit, _FETCH_LIMIT))
+        candidates = _mul_add_candidates(mention, candidates)  # [mul_labels]
         candidates = _merge_alias_candidates(mention, candidates)
         return _rerank_by_label_match(mention, _rerank_by_popularity(candidates, limit))
 
@@ -246,8 +247,8 @@ def _alias_candidates(mention: str) -> list[dict]:
         rows = sparql_executor.run_sparql(
             "PREFIX skos: <http://www.w3.org/2004/02/skos/core#>\n"
             "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n"
-            f'SELECT DISTINCT ?e ?l WHERE {{ ?e skos:altLabel "{lit}"@en . '
-            f'OPTIONAL {{ ?e rdfs:label ?l . FILTER(LANG(?l) = "en") }} }} LIMIT {_ALIAS_LIMIT}')
+            f'SELECT DISTINCT ?e ?l WHERE {{ {_alx_pattern(lit)} '
+            f'OPTIONAL {{ ?e rdfs:label ?l . FILTER({_alx_label_filter()}) }} }} LIMIT {_ALIAS_LIMIT}')
         seen = set()
         for row in rows:
             qid = _qid_of(row.get("e"))
@@ -268,7 +269,7 @@ def _merge_alias_candidates(mention: str, candidates: list[dict]) -> list[dict]:
     if not getattr(config, "ALIAS_LOOKUP", True):
         return candidates
     has_label_match = any(c.get("match") == "exact" for c in candidates)
-    if has_label_match and not _is_acronym(mention):
+    if has_label_match and not _is_acronym(mention) and not _alx_always():  # [alias_extend]
         return candidates
     have = {c["id"] for c in candidates}
     extra = [c for c in _alias_candidates(mention) if c["id"] not in have]
@@ -283,3 +284,102 @@ def _is_acronym(mention: str) -> bool:
     
     m = (mention or "").strip()
     return bool(re.fullmatch(r"(?:[A-Z0-9][.&-]?){2,8}", m)) and sum(ch.isupper() for ch in m) >= 2
+
+
+# [mul_labels]
+import os as _mul_os
+
+_MUL_PREFIX = """PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+"""
+_MUL_MAX = 200                # max QIDs ανά ερώτημα
+_MUL_CACHE = {}               # mention -> [qid]
+_MUL_WARNED = [False]
+
+
+def _mul_enabled():
+    v = _mul_os.getenv("MUL_LABEL_LOOKUP")
+    if v is None:
+        v = getattr(config, "MUL_LABEL_LOOKUP", "off")
+    return str(v).strip().lower() in ("on", "1", "true", "yes")
+
+
+def _mul_variants(mention):
+    m = " ".join((mention or "").split())
+    if not m or len(m) > 120:
+        return []
+    out = [m]
+    if m == m.lower() and m.title() != m:      # mention όλο με μικρά: δοκίμασε και Title Case
+        out.append(m.title())
+    return out
+
+
+def _mul_lookup(mention):
+    """QIDs των οποίων το label @mul είναι ακριβώς το mention."""
+    if mention in _MUL_CACHE:
+        return _MUL_CACHE[mention]
+    from . import sparql_executor
+    found = []
+    try:
+        for v in _mul_variants(mention):
+            lit = v.replace("\\", "\\\\").replace('"', '\\"')
+            q = (_MUL_PREFIX + 'SELECT DISTINCT ?s WHERE { ?s rdfs:label "' + lit + '"@mul } LIMIT ' + str(_MUL_MAX))
+            for row in sparql_executor.run_sparql(q):
+                qid = _qid_of(row.get("s"))
+                if re.fullmatch(r"Q\d+", qid) and qid not in found:
+                    found.append(qid)
+    except Exception as e:
+        if not _MUL_WARNED[0]:
+            _MUL_WARNED[0] = True
+            print(f"[entity_linker] MUL_LABEL_LOOKUP: αποτυχία ερωτήματος ({e}). Συνεχίζω χωρίς.")
+        return []                                  # δεν γίνεται cache αποτυχίας
+    _MUL_CACHE[mention] = found
+    return found
+
+
+def _mul_add_candidates(mention, candidates):
+    if not _mul_enabled():
+        return candidates
+    qids = _mul_lookup(mention)
+    if not qids:
+        return candidates
+    by_id = {c.get("id"): c for c in candidates}
+    added = []
+    for q in qids:
+        c = by_id.get(q)
+        if c is not None:
+            if c.get("match") != "exact":          # το βρήκε και η σημασιολογική αναζήτηση: ανεβαίνει σε exact
+                c["match"] = "exact"
+                c["source"] = "endpoint_mul"
+        else:
+            added.append({"id": q, "label": mention, "description": None, "score": 1.0,
+                          "match": "exact", "source": "endpoint_mul"})
+    return candidates + added
+
+
+# [alias_extend]
+import os as _alx_os
+
+
+def _alx_mode():
+    v = _alx_os.getenv("ALIAS_EXTEND")
+    if v is None:
+        v = getattr(config, "ALIAS_EXTEND", "off")
+    return str(v).strip().lower()
+
+
+def _alx_mul():
+    return "mul" in _alx_mode()
+
+
+def _alx_always():
+    return "always" in _alx_mode()
+
+
+def _alx_pattern(lit):
+    if _alx_mul():
+        return '{ ?e skos:altLabel "' + lit + '"@en } UNION { ?e skos:altLabel "' + lit + '"@mul } .'
+    return '?e skos:altLabel "' + lit + '"@en .'
+
+
+def _alx_label_filter():
+    return 'LANG(?l) = "en" || LANG(?l) = "mul"' if _alx_mul() else 'LANG(?l) = "en"'

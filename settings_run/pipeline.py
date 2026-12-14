@@ -615,13 +615,51 @@ SOFT_POOL_MIN = float(_sp_os.getenv("SOFT_POOL_MIN", "0.3") or 0.3)
 SOFT_POOL_NEIGHBORS = int(_sp_os.getenv("SOFT_POOL_NEIGHBORS", "300") or 300)
 _SP_ENTITIES = 3          # πόσες οντότητες (η πρώτη υποψήφια κάθε mention) εξερευνώνται
 _SP_PER_GROUP = 3         # max patterns ανά (οντότητα, είδος, πρώτο property) 
-_SP_CACHE = {}
+# [cost_counters]
+_POOL_COST = {"queries": 0, "seconds": 0.0, "saved": 0}
+
+
+class _PoolCache(dict):
+    """Όπως ένα dict, αλλά θυμάται πόσα ερωτήματα κόστισε κάθε εγγραφή, ώστε να μετράμε και όσα γλιτώσαμε από τη cache."""
+    def __init__(self):
+        super().__init__()
+        self._cost, self._mark = {}, {}
+
+    def __contains__(self, key):
+        hit = dict.__contains__(self, key)
+        if not hit:
+            self._mark[key] = _POOL_COST["queries"]
+        return hit
+
+    def __getitem__(self, key):
+        _POOL_COST["saved"] += self._cost.get(key, 0)
+        return dict.__getitem__(self, key)
+
+    def __setitem__(self, key, value):
+        self._cost[key] = _POOL_COST["queries"] - self._mark.get(key, _POOL_COST["queries"])
+        dict.__setitem__(self, key, value)
+
+
+_SP_CACHE = _PoolCache()
 _SP_STRUCT = {"P31", "P279"}
 _SP_PROP = "http://www.wikidata.org/prop/P"
 _SP_DIR = "http://www.wikidata.org/prop/direct/P"
 _SP_QUAL = "http://www.wikidata.org/prop/qualifier/P"
 _SP_STAT = "http://www.wikidata.org/prop/statement/P"
 _SP_ENT = "http://www.wikidata.org/entity/Q"
+SOFT_POOL3 = _sp_os.getenv("SOFT_POOL3", "off").lower() in ("on", "1", "true", "yes")   # [pool_hop3]
+SOFT_POOL3_SEEDS = int(_sp_os.getenv("SOFT_POOL3_SEEDS", "6") or 6)
+SOFT_POOL3_MIN = float(_sp_os.getenv("SOFT_POOL3_MIN", "0.5") or 0.5)
+SOFT_POOL3_MAX = int(_sp_os.getenv("SOFT_POOL3_MAX", "3") or 3)
+SOFT_POOL3_RESERVE = _sp_os.getenv("SOFT_POOL3_RESERVE", "off").lower() in ("on", "1", "true", "yes")   # [pool3_reserve]
+SOFT_POOL3_SCOPE = _sp_os.getenv("SOFT_POOL3_SCOPE", "third").lower()   # "third": μόνο στην τρίτη προσπάθεια (n-gram fallback), "all": παντού
+POOL_DEPTH = (_sp_os.getenv("POOL_DEPTH", "") or "").strip()   # [pool_depth]
+POOL_DEPTH_MODE = (_sp_os.getenv("POOL_DEPTH_MODE", "fixed") or "fixed").strip().lower()
+POOL_DEPTH_MAP = (_sp_os.getenv("POOL_DEPTH_MAP", "1:2,2-3:3,4+:4") or "1:2,2-3:3,4+:4").strip()
+POOL_CLASS_FILE = (_sp_os.getenv("POOL_CLASS_FILE", "") or "").strip()
+SOFT_POOL4_MAX = int(_sp_os.getenv("SOFT_POOL4_MAX", "2") or 2)
+POOL_NO_INVERSE = _sp_os.getenv("POOL_NO_INVERSE", "off").lower() in ("on", "1", "true", "yes")   # [no_inverse]
+POOL_CHAIN_DEDUP = _sp_os.getenv("POOL_CHAIN_DEDUP", "off").lower() in ("on", "1", "true", "yes")   # [chain_dedup]
 
 
 def _sp_meta():
@@ -634,10 +672,15 @@ def _sp_meta():
 
 
 def _sp_rows(query):
+    import time as _pc_time   # [cost_counters]
+    _t = _pc_time.time()
+    _POOL_COST["queries"] += 1
     try:
         return sparql_executor.run_sparql(query, timeout=25, max_retries=1) or []
     except Exception:
         return []
+    finally:
+        _POOL_COST["seconds"] += _pc_time.time() - _t
 
 
 def _sp_id(uri):
@@ -694,6 +737,221 @@ def _sp_hop2(qid):
     return out
 
 
+# [pool_hop3]
+def _sp_hop3(qid, d, p1, p2):
+    """Τρίτο βήμα: properties των items στα οποία καταλήγει το hop2 pattern. [{"p3","n"}]. Δείγμα 300 items, μόνο entities."""
+    key = ("h3", qid, d, p1, p2)
+    if key in _SP_CACHE:
+        return _SP_CACHE[key]
+    ent = "<http://www.wikidata.org/entity/%s>" % qid
+    if d == "out":
+        first = ent + " <" + _SP_DIR + p1[1:] + "> ?nb ."
+    else:
+        first = "?nb <" + _SP_DIR + p1[1:] + "> " + ent + " ."
+    q = ('SELECT ?p3 (COUNT(*) AS ?n3) WHERE { { SELECT ?m WHERE { ' + first + ' ?nb <' + _SP_DIR + p2[1:] + '> ?m . '
+         'FILTER(STRSTARTS(STR(?m), "' + _SP_ENT + '")) } LIMIT 300 } '
+         '?m ?p3 ?o . FILTER(STRSTARTS(STR(?p3), "' + _SP_DIR + '")) } GROUP BY ?p3')
+    rows = _sp_rows(q)
+    out = [{"p3": _sp_id(r.get("p3")), "n": _sp_int(r.get("n3"))} for r in rows]
+    if rows:   # αποτυχία/κενό δεν μπαίνει στο cache
+        _SP_CACHE[key] = out
+    return out
+
+
+# [chain_dedup]
+def _sp_chain_dedup(lst):
+    """Κρατά την πρώτη (καλύτερη, η λίστα είναι ήδη ταξινομημένη) παραλλαγή ανά αλυσίδα από το 2ο βήμα και πέρα."""
+    if not POOL_CHAIN_DEDUP:
+        return lst
+    out, seen = [], set()
+    for i in lst:
+        ids = re.findall(r"wdt:(P\d+)", i.get("pattern", ""))
+        key = tuple(ids[1:]) or i.get("pattern")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(i)
+    return out
+
+
+# [no_inverse]
+_SP_INV = {}
+
+
+def _sp_is_inverse(a, b):
+    """True αν τα properties a, b είναι δηλωμένα αντίστροφα (P1696), προς οποιαδήποτε κατεύθυνση. Φορτώνει τα ζευγάρια μία φορά."""
+    if not POOL_NO_INVERSE:
+        return False
+    if "pairs" not in _SP_INV:
+        q = ('SELECT ?a ?b WHERE { ?a <' + _SP_DIR[:-1] + 'P1696> ?b . '
+             'FILTER(STRSTARTS(STR(?a), "http://www.wikidata.org/entity/P")) FILTER(STRSTARTS(STR(?b), "http://www.wikidata.org/entity/P")) }')
+        rows = _sp_rows(q)
+        pairs = set()
+        for r in rows:
+            x, y = _sp_id(r.get("a")), _sp_id(r.get("b"))
+            if x and y:
+                pairs.add((x, y)); pairs.add((y, x))
+        if rows:   # κενό/αποτυχία δεν μπαίνει στο cache
+            _SP_INV["pairs"] = pairs
+        else:
+            return False
+    return (a, b) in _SP_INV["pairs"]
+
+
+# [pool_depth]
+def _sp_class_map():
+    """Φορτώνει (μία φορά) το JSON {ερώτηση: κλάση}. Λείπει/αποτυχία => κενό."""
+    if "m" not in _SP_CLASS_CACHE:
+        m = {}
+        if POOL_CLASS_FILE:
+            try:
+                import json as _json
+                with open(POOL_CLASS_FILE, encoding="utf-8") as f:
+                    m = _json.load(f)
+            except Exception as e:
+                print("[pool_depth] δεν διαβάστηκε το POOL_CLASS_FILE: %s" % e)
+        _SP_CLASS_CACHE["m"] = m
+    return _SP_CLASS_CACHE["m"]
+
+
+_SP_CLASS_CACHE = {}
+
+
+def _sp_depth_for(question):
+    """Βάθος του pool για αυτή την ερώτηση (2..4). Καταγράφεται στο _POOL_COST["depth"]."""
+    base = int(POOL_DEPTH) if POOL_DEPTH.isdigit() else (3 if SOFT_POOL3 else 2)
+    depth = base
+    if POOL_DEPTH_MODE in ("adaptive", "oracle"):
+        mp = {}
+        for part in POOL_DEPTH_MAP.split(","):
+            if ":" in part:
+                k, v = part.rsplit(":", 1)
+                if v.strip().isdigit():
+                    mp[k.strip()] = int(v)
+        depth = mp.get(_sp_class_map().get(question), 2)
+    depth = max(2, min(4, depth))
+    _POOL_COST["depth"] = depth
+    return depth
+
+
+def _sp_hop4(qid, d, p1, p2, p3):
+    """Τέταρτο βήμα: properties των items στα οποία καταλήγει το hop3 pattern. Δείγμα 300 items, μόνο entities."""
+    key = ("h4", qid, d, p1, p2, p3)
+    if key in _SP_CACHE:
+        return _SP_CACHE[key]
+    ent = "<http://www.wikidata.org/entity/%s>" % qid
+    if d == "out":
+        first = ent + " <" + _SP_DIR + p1[1:] + "> ?nb ."
+    else:
+        first = "?nb <" + _SP_DIR + p1[1:] + "> " + ent + " ."
+    q = ('SELECT ?p4 (COUNT(*) AS ?n4) WHERE { { SELECT ?m2 WHERE { ' + first + ' ?nb <' + _SP_DIR + p2[1:] + '> ?m . '
+         '?m <' + _SP_DIR + p3[1:] + '> ?m2 . FILTER(STRSTARTS(STR(?m2), "' + _SP_ENT + '")) } LIMIT 300 } '
+         '?m2 ?p4 ?o . FILTER(STRSTARTS(STR(?p4), "' + _SP_DIR + '")) } GROUP BY ?p4')
+    rows = _sp_rows(q)
+    out = [{"p4": _sp_id(r.get("p4")), "n": _sp_int(r.get("n4"))} for r in rows]
+    if rows:
+        _SP_CACHE[key] = out
+    return out
+
+
+def _sp_pool4(top3, meta, question, relation_chain):
+    """Επεκτείνει τα επιλεγμένα hop3 items κατά ένα βήμα (kind hop4)."""
+    cand = []
+    for s in top3[:SOFT_POOL3_SEEDS]:
+        if not s.get("chain"):
+            continue
+        d, p1, p2, p3 = s["chain"]
+        rows = _sp_hop4(s["qid"], d, p1, p2, p3)
+        mx = max([r["n"] for r in rows] or [0])
+        for r in rows:
+            p4 = r["p4"]
+            if p4 in _SP_STRUCT or p4 in (p1, p2, p3) or not _sp_ok(p4, meta) or _sp_is_inverse(p3, p4):   # [no_inverse]
+                continue
+            if r["n"] < 2 and mx >= 2:
+                continue
+            cand.append((s, p4, r["n"]))
+    if not cand:
+        return []
+    labels = list(dict.fromkeys(meta[c[1]]["label"] for c in cand))
+    pseudo = [{"property_id": l, "property_label": l, "direction": "out"} for l in labels]
+    best = {}
+    for rel in [r for r in dict.fromkeys(relation_chain or []) if r] + [question]:
+        for x in subgraph.rank_properties(rel, pseudo, top_k=len(pseudo)):
+            best[x["property_id"]] = max(best.get(x["property_id"], 0.0), float(x["score"]))
+    new, seen = [], set()
+    for s, p4, n4 in cand:
+        s4 = best.get(meta[p4]["label"], 0.0)
+        if s4 < SOFT_POOL3_MIN:
+            continue
+        d, p1, p2, p3 = s["chain"]
+        qid = s["qid"]
+        if d == "out":
+            pat = "wd:%s wdt:%s ?n . ?n wdt:%s ?m . ?m wdt:%s ?m2 . ?m2 wdt:%s ?x" % (qid, p1, p2, p3, p4)
+        else:
+            pat = "?n wdt:%s wd:%s . ?n wdt:%s ?m . ?m wdt:%s ?m2 . ?m2 wdt:%s ?x" % (p1, qid, p2, p3, p4)
+        if pat in seen:
+            continue
+        seen.add(pat)
+        new.append({"qid": qid, "el": s["el"], "kind": "hop4", "group": (qid, "hop4", d, p1, p2, p3), "pid": p4,
+                    "rank_label": meta[p4]["label"], "n": n4, "pattern": pat, "score": (s["s2"] + s["s3"] + s4) / 3.0,
+                    "display": "%s of the %s of the %s of related items, via '%s'" % (
+                        meta[p4]["label"], meta[p3]["label"], meta[p2]["label"], meta[p1]["label"])})
+    new.sort(key=lambda i: (-i["score"], -i["n"]))
+    return _sp_chain_dedup(new)[:SOFT_POOL4_MAX]   # [chain_dedup]
+
+
+def _sp_pool3(items, meta, question, relation_chain):
+    """Επιστρέφει νέα items (kind hop3) που επεκτείνουν τα καλύτερα hop2 items κατά ένα βήμα."""
+    seeds = sorted((i for i in items if i.get("kind") == "hop2" and i.get("hop") and i["score"] >= SOFT_POOL_MIN),
+                   key=lambda i: (-i["score"], -i["n"]))[:SOFT_POOL3_SEEDS]
+    cand = []
+    for s in seeds:
+        d, p1, p2 = s["hop"]
+        rows = _sp_hop3(s["qid"], d, p1, p2)
+        mx = max([r["n"] for r in rows] or [0])
+        for r in rows:
+            p3 = r["p3"]
+            if p3 in _SP_STRUCT or p3 in (p1, p2) or not _sp_ok(p3, meta) or _sp_is_inverse(p2, p3):   # [no_inverse]
+                continue
+            if r["n"] < 2 and mx >= 2:
+                continue
+            cand.append((s, p3, r["n"]))
+    if not cand:
+        return []
+    labels = list(dict.fromkeys(meta[c[1]]["label"] for c in cand))
+    pseudo = [{"property_id": l, "property_label": l, "direction": "out"} for l in labels]
+    best = {}
+    for rel in [r for r in dict.fromkeys(relation_chain or []) if r] + [question]:
+        for x in subgraph.rank_properties(rel, pseudo, top_k=len(pseudo)):
+            best[x["property_id"]] = max(best.get(x["property_id"], 0.0), float(x["score"]))
+    new, seen = [], set()
+    for s, p3, n3 in cand:
+        s3 = best.get(meta[p3]["label"], 0.0)
+        if s3 < SOFT_POOL3_MIN:
+            continue
+        d, p1, p2 = s["hop"]
+        qid = s["qid"]
+        if d == "out":
+            pat = "wd:%s wdt:%s ?n . ?n wdt:%s ?m . ?m wdt:%s ?x" % (qid, p1, p2, p3)
+        else:
+            pat = "?n wdt:%s wd:%s . ?n wdt:%s ?m . ?m wdt:%s ?x" % (p1, qid, p2, p3)
+        if pat in seen:
+            continue
+        seen.add(pat)
+        new.append({"qid": qid, "el": s["el"], "kind": "hop3", "group": (qid, "hop3", d, p1, p2), "pid": p3,
+                    "chain": (d, p1, p2, p3), "s2": s["score"], "s3": s3,   # [pool_depth]
+                    "rank_label": meta[p3]["label"], "n": n3, "pattern": pat, "score": (s["score"] + s3) / 2.0,
+                    "display": "%s of the %s of related items, via '%s'" % (meta[p3]["label"], meta[p2]["label"], meta[p1]["label"])})
+    new.sort(key=lambda i: (-i["score"], -i["n"]))
+    top3 = _sp_chain_dedup(new)[:SOFT_POOL3_MAX]   # [chain_dedup]
+    if (_POOL_COST.get("depth") or 3) >= 4:   # [pool_depth]
+        try:
+            top3 = top3 + _sp_pool4(top3, meta, question, relation_chain)
+        except Exception as e:
+            print("[pool_depth] hop4 αποτυχία: %s" % e)
+    return top3
+
+
 def _soft_pool_candidates(question, entity_links, relation_chain):
     """Επιπλέον υποψήφια του soft hint: qualifiers + hop2, με έτοιμο pattern. Κατάταξη με relation mentions + ολόκληρη την ερώτηση."""
     meta = _sp_meta()
@@ -734,6 +992,7 @@ def _soft_pool_candidates(question, entity_links, relation_chain):
             else:
                 pat = "?n wdt:%s wd:%s . ?n wdt:%s ?x" % (p1, qid, p2)
             items.append({"qid": qid, "el": el, "kind": "hop2", "group": (qid, "hop2", d, p1), "pid": p2,
+                          "hop": (d, p1, p2),   # [pool_hop3]
                           "rank_label": meta[p2]["label"], "n": r["n"], "pattern": pat,
                           "display": "%s of related items, via '%s'" % (meta[p2]["label"], meta[p1]["label"])})
     if not items:
@@ -746,6 +1005,17 @@ def _soft_pool_candidates(question, entity_links, relation_chain):
             best[x["property_id"]] = max(best.get(x["property_id"], 0.0), float(x["score"]))
     for i in items:
         i["score"] = best.get(i["rank_label"], 0.0)
+    _h3_reserved = []   # [pool3_reserve]
+    _pdepth = _sp_depth_for(question)   # [pool_depth]
+    if _pdepth >= 3 and (SOFT_POOL3_SCOPE == "all" or globals().get("_NG_WIDE")):   # [pool_hop3]
+        try:
+            _h3 = _sp_pool3(items, meta, question, relation_chain)
+            if SOFT_POOL3_RESERVE:   # [pool3_reserve]
+                _h3_reserved = _h3
+            else:
+                items = items + _h3
+        except Exception as e:
+            print("[pool_hop3] αποτυχία: %s" % e)
     items = sorted((i for i in items if i["score"] >= SOFT_POOL_MIN), key=lambda i: (-i["score"], -i["n"]))
     out, per, seen = [], {}, set()
     for i in items:
@@ -758,6 +1028,23 @@ def _soft_pool_candidates(question, entity_links, relation_chain):
                     "score": round(i["score"], 3), "pattern": i["pattern"]})
         if len(out) >= SOFT_POOL_MAX:
             break
+    for i in _h3_reserved:   # [pool3_reserve]
+        if i["pattern"] in seen:
+            continue
+        seen.add(i["pattern"])
+        out.append({"qid": i["qid"], "entity_label": i["el"], "relation": "(question)", "property_id": i["pid"],
+                    "property_label": i["display"], "direction": "2",
+                    "score": round(i["score"], 3), "pattern": i["pattern"]})
+    try:   # [pool_log]
+        _POOL_EXEC_LOG.append([dict(_o) for _o in out])   # [pool_exec]
+        _POOL_EXEC_RELS.extend(list(relation_chain or []))   # [pool_exec_rels]
+        _lst = _POOL_COST.setdefault("items", [])
+        for _o in out:
+            _p = _o.get("pattern", "")
+            _lst.append({"hops": _p.count("wdt:") if "pq:" not in _p else None, "kind": "qual" if "pq:" in _p else "hop",
+                         "score": _o.get("score"), "pattern": _p})
+    except Exception:
+        pass
     return out
 
 
@@ -1653,4 +1940,158 @@ def diagnostics(result: dict) -> dict:
     d = _cz_prev_diagnostics(result)
     if result.get("count_zero"):
         d["count_zero"] = result["count_zero"]
+    return d
+
+
+# [pool_exec] Εκτέλεση pool patterns χωρίς LLM όταν όλα τα άλλα δίνουν κενό (βλ. apply_38_pool_exec.py)
+import os as _pe_os
+import re as _pe_re
+
+POOL_EXEC = _pe_os.getenv("POOL_EXEC", "off").lower() in ("on", "1", "true", "yes")
+POOL_EXEC_MAX = int(_pe_os.getenv("POOL_EXEC_MAX", "4") or 4)
+POOL_EXEC_MIN_COVER = float(_pe_os.getenv("POOL_EXEC_MIN_COVER", "0.5") or 0.5)
+POOL_EXEC_DEPTH = int(_pe_os.getenv("POOL_EXEC_DEPTH", "") or 0)   # [pool_exec_depth] 0 = off
+_POOL_EXEC_LOG = []
+_POOL_EXEC_RELS = []   # [pool_exec_rels]
+_PE_PREFIX = "PREFIX wd: <http://www.wikidata.org/entity/>\nPREFIX wdt: <http://www.wikidata.org/prop/direct/>\n\n"
+
+
+def _pe_cover(cands, rels):
+    """Κάλυψη κάθε pattern: μέσος όρος, ανά relation mention, του καλύτερου σκορ μεταξύ mention και των properties του pattern."""
+    meta = _sp_meta()
+    rels = [r for r in dict.fromkeys(rels or []) if r]
+    if not rels or not meta:
+        return {c["pattern"]: c.get("score", 0.0) for c in cands}
+    pids = lambda pat: [p for p in _pe_re.findall(r"wdt:(P\d+)", pat) if p in meta]
+    labels = list(dict.fromkeys(meta[p]["label"] for c in cands for p in pids(c["pattern"])))
+    pseudo = [{"property_id": l, "property_label": l, "direction": "out"} for l in labels]
+    per_rel = {}
+    for r in rels:
+        per_rel[r] = {x["property_id"]: float(x["score"]) for x in subgraph.rank_properties(r, pseudo, top_k=len(pseudo))}
+    out = {}
+    for c in cands:
+        ls = [meta[p]["label"] for p in pids(c["pattern"])]
+        vals = [max([per_rel[r].get(l, 0.0) for l in ls] or [0.0]) for r in rels]
+        out[c["pattern"]] = sum(vals) / len(vals)
+    return out
+
+
+def _pe_type_filter(answer_type):
+    for t in (answer_type or [])[:1]:
+        if t.get("id"):
+            prop = t.get("prop") or "P31"
+            if prop == "P31":
+                return " ?x wdt:P31/wdt:P279* wd:%s ." % t["id"]
+            return " ?x wdt:%s wd:%s ." % (prop, t["id"])
+    return ""
+
+
+def _pe_deep_candidates(question, result, rels):   # [pool_exec_depth]
+    """Τρέχει το pool με βάθος POOL_EXEC_DEPTH (προσωρινά) ώστε τα βαθιά patterns να μπουν στο _POOL_EXEC_LOG. Επαναφέρει τις ρυθμίσεις."""
+    global POOL_DEPTH, POOL_DEPTH_MODE, SOFT_POOL3_SCOPE, SOFT_POOL3_RESERVE
+    saved = (POOL_DEPTH, POOL_DEPTH_MODE, SOFT_POOL3_SCOPE, SOFT_POOL3_RESERVE, _POOL_COST.get("depth"))
+    try:
+        POOL_DEPTH, POOL_DEPTH_MODE, SOFT_POOL3_SCOPE, SOFT_POOL3_RESERVE = str(POOL_EXEC_DEPTH), "fixed", "all", True
+        return _soft_pool_candidates(question, result.get("entity_links") or {}, rels)
+    finally:
+        POOL_DEPTH, POOL_DEPTH_MODE, SOFT_POOL3_SCOPE, SOFT_POOL3_RESERVE = saved[:4]
+        _POOL_COST["depth"] = saved[4]
+
+
+_pe_prev_answer_question = answer_question
+_pe_prev_diagnostics = diagnostics
+
+
+def answer_question(question: str, *args, **kwargs) -> dict:
+    _POOL_EXEC_LOG.clear()
+    _POOL_EXEC_RELS.clear()   # [pool_exec_rels]
+    result = _pe_prev_answer_question(question, *args, **kwargs)
+    if not POOL_EXEC:
+        return result
+    try:
+        if not (_cz_is_empty(result) or _cz_zero_final(result)):
+            return result
+        qtxt = (question or "").strip().lower()
+        if qtxt.startswith("how many") or _pe_re.search(r"\bASK\b", result.get("sparql") or ""):
+            result["pool_exec"] = {"status": "skipped"}
+            return result
+        if POOL_EXEC_DEPTH:   # [pool_exec_depth]
+            try:
+                _pe_deep_candidates(question, result, list(dict.fromkeys(list(_POOL_EXEC_RELS) + list(((result.get("mentions") or {}).get("relations")) or []))))
+            except Exception as _e:
+                print("[pool_exec_depth] αποτυχία: %s" % _e)
+        best = {}
+        for lst in _POOL_EXEC_LOG:
+            for c in lst:
+                pat = c.get("pattern") or ""
+                if c.get("direction") != "2" or "?x" not in pat:
+                    continue
+                if pat not in best or c.get("score", 0) > best[pat].get("score", 0):
+                    best[pat] = c
+        cands = list(best.values())
+        if not cands:
+            result["pool_exec"] = {"status": "no_gain", "tried": []}
+            return result
+        rels = list(dict.fromkeys(list(_POOL_EXEC_RELS) + list(((result.get("mentions") or {}).get("relations")) or [])))   # [pool_exec_rels]
+        cover = _pe_cover(cands, rels)
+        order = sorted(cands, key=lambda c: (-round(cover[c["pattern"]], 2), c["pattern"].count("wdt:"), -c.get("score", 0.0)))   # [pool_exec_tb]
+        order = [c for c in order if cover[c["pattern"]] >= POOL_EXEC_MIN_COVER][:POOL_EXEC_MAX]
+        flt = _pe_type_filter(result.get("answer_type"))
+        tried = []
+        for c in order:
+            q = _PE_PREFIX + "SELECT DISTINCT ?x WHERE { " + c["pattern"] + " ." + flt + " } LIMIT 500"
+            rows = _rx_run(q)
+            tried.append({"pattern": c["pattern"], "cover": round(cover[c["pattern"]], 3), "rows": len(rows)})
+            if rows:
+                result.update({"results": rows, "labeled_results": rows, "sparql": q,
+                               "method": f"{result.get('method')}+pool_exec"})
+                result["pool_exec"] = {"status": "used", "tried": tried, "rels": rels, "deep": POOL_EXEC_DEPTH}   # [pool_exec_depth]
+                return result
+        result["pool_exec"] = {"status": "no_gain", "tried": tried}
+    except Exception as e:
+        result["pool_exec"] = {"status": "error", "error": str(e)[:200]}
+    return result
+
+
+def diagnostics(result: dict) -> dict:
+    d = _pe_prev_diagnostics(result)
+    if result.get("pool_exec"):
+        d["pool_exec"] = result["pool_exec"]
+    return d
+
+
+# [cost_counters] Μετρητές κόστους ανά ερώτηση (βλ. apply_34_cost_counters.py). Δεν αλλάζουν καμία απάντηση.
+import time as _cc_time2
+
+_cc_prev_answer_question = answer_question
+_cc_prev_diagnostics = diagnostics
+
+
+def answer_question(question: str, *args, **kwargs) -> dict:
+    sparql_executor.COST["queries"] = 0
+    sparql_executor.COST["seconds"] = 0.0
+    _POOL_COST.update({"queries": 0, "seconds": 0.0, "saved": 0, "depth": None, "items": []})
+    _t0 = _cc_time2.time()
+    result = _cc_prev_answer_question(question, *args, **kwargs)
+    try:
+        result["cost"] = {
+            "endpoint_queries": sparql_executor.COST["queries"],
+            "endpoint_seconds": round(sparql_executor.COST["seconds"], 2),
+            "pool_queries": _POOL_COST["queries"],
+            "pool_seconds": round(_POOL_COST["seconds"], 2),
+            "pool_saved_by_cache": _POOL_COST["saved"],
+            "pool_logical_queries": _POOL_COST["queries"] + _POOL_COST["saved"],
+            "pool_depth": _POOL_COST.get("depth"),   # [pool_depth]
+            "pool_items": _POOL_COST.get("items"),   # [pool_log]
+            "wall_seconds": round(_cc_time2.time() - _t0, 1),
+        }
+    except Exception:
+        pass
+    return result
+
+
+def diagnostics(result: dict) -> dict:
+    d = _cc_prev_diagnostics(result)
+    if result.get("cost"):
+        d["cost"] = result["cost"]
     return d

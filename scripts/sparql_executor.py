@@ -1,5 +1,5 @@
-
 import os
+import re
 import time
 
 import requests
@@ -10,7 +10,7 @@ try:
 except Exception:  
     _USER_AGENT = "kgqa-thesis/0.1"
 
-DEFAULT_ENDPOINT = "https://backend.wikikgqa.skynet.coypu.org"
+DEFAULT_ENDPOINT = "http://155.207.113.40:7001"
 
 
 def _cfg(name: str, default=None):
@@ -81,7 +81,33 @@ def _parse_response(data: dict) -> list[dict]:
     return []
 
 
+# [strip_service]
+_SVC_RE = re.compile(r"SERVICE\s+wikibase:label\s*\{", re.I)
+
+
+def _strip_label_service(query: str) -> str:
+    """Αφαιρεί κάθε `SERVICE wikibase:label { ... }` (ισορροπημένες αγκύλες). Χωρίς τέτοιο block επιστρέφει το ίδιο string."""
+    out = query
+    while True:
+        m = _SVC_RE.search(out)
+        if not m:
+            return out
+        depth, i = 1, m.end()
+        while i < len(out) and depth:
+            depth += (out[i] == "{") - (out[i] == "}")
+            i += 1
+        if depth:      # μη ισορροπημένες αγκύλες: δεν αγγίζουμε τίποτα
+            return query
+        out = out[:m.start()] + out[i:]
+
+
+def _strip_enabled() -> bool:
+    return os.getenv("STRIP_LABEL_SERVICE", "off").lower() in ("on", "1", "true", "yes")
+
+
 def _run_once(endpoint: str, query: str, timeout: int) -> list[dict]:
+    if _strip_enabled():   # [strip_service]
+        query = _strip_label_service(query)
    
     headers = {
         "Accept": _cfg("WIKIKGQA_ACCEPT", "application/qlever-results+json"),
@@ -203,6 +229,22 @@ def run_sparql(query, *args, **kwargs):
         return _cz_orig_run_sparql(query, *args, **kwargs)
     finally:
         _CZ_PLAIN[0] -= 1
+
+
+# [cost_counters] Μετρητές ερωτημάτων προς τον endpoint (δεν αλλάζουν τη συμπεριφορά).
+import time as _cc_time
+
+COST = {"queries": 0, "seconds": 0.0}
+_cc_orig_run_sparql_checked = run_sparql_checked
+
+
+def run_sparql_checked(query, *args, **kwargs):
+    _t = _cc_time.time()
+    try:
+        return _cc_orig_run_sparql_checked(query, *args, **kwargs)
+    finally:
+        COST["queries"] += 1
+        COST["seconds"] += _cc_time.time() - _t
 
 
 if __name__ == "__main__":
